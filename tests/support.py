@@ -6,6 +6,7 @@ from core.schemas import (
     AuditVerdict,
     ContextSummary,
     DicePlan,
+    SecretDicePlan,
     RoundResolution,
     ScenarioTitle,
     ServerEvent,
@@ -44,6 +45,9 @@ class FakeResolver:
 
     def configure_chance_rule(self, rule) -> None:
         self.chance_rule = rule
+
+    def configure_secret_actions(self, enabled) -> None:
+        self.secret_actions_enabled = enabled
 
     def __init__(self) -> None:
         """Initialize the fake resolver state."""
@@ -86,6 +90,12 @@ class FakeResolver:
         pass
 
     async def plan_dice(self, actions, current_state=""):
+        if getattr(actions, "secret_actions", {}):
+            return SecretDicePlan(
+                rolls={name: False for name in actions},
+                hidden_rolls=[],
+                secret_rolls={name: False for name in actions.secret_actions},
+            )
         return DicePlan(rolls={name: False for name in actions}, hidden_rolls=[])
 
     async def stage_start_state(self, names):
@@ -153,6 +163,8 @@ class FakeClient:
         result = self.result
         if callable(result):
             result = result(kwargs)
+        elif kwargs["response_format"] is AuditVerdict:
+            result = AuditVerdict(preserved=True, corrections=[])
         elif isinstance(result, DicePlan) and kwargs["response_format"] in (
             AuditVerdict,
             SummaryAudit,
