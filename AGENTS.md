@@ -3,6 +3,21 @@
 This guide is for developers and coding assistants. For playing, use [README.md](README.md).
 For setup, use [INSTALL.md](INSTALL.md) or [DOCKER.md](DOCKER.md).
 
+Secret-action mode: scenario_init accepts strict secret_actions_enabled (default false).
+Action submissions pair mandatory action with optional secret_action. RoundActions carries
+secret attempts/dice separately; SecretDicePlan and SecretRoundResolution use exact submitter
+keys. PendingRound retains secret dice for retries. Public results are explicitly projected;
+secret_result events go to their owner and private_journal_request pages only that owner's
+PrivateJournal, with independent cursors. Host status grants no override. Private replay and
+History browsing never feed PublicJournal or its export. HTML transcripts include all secret
+actions, outcomes and dice; model chain-of-thought is not requested. Preserve visibility and
+knowledge boundaries in retained history and summary audits. Mode assumes cooperative model
+use; semantic secrecy is best-effort. New games replace private journals with the engine.
+Enabled-mode narrative outputs also receive a bounded joint privacy/consistency audit via
+event_audit before remembering/commit, including regular-only rounds after earlier secrets.
+Rejections use the existing repair/retry path. This adds inference cost and does not guarantee
+secrecy. benchmarks/check_secret_actions.py requires --live and forces process-local compaction.
+
 It describes the current code. A difference from older requirements does not give permission
 to change the product. Record proposed fixes in TASKS.md.
 

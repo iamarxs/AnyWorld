@@ -33,6 +33,21 @@ scenario; the local backend currently requests English narration.
 
 ## How to play
 
+The host can enable **secret actions** during scenario setup. Every turn still requires
+a regular action; a second, optional secret action is submitted with it. Both share the
+same time and resources and resolve simultaneously with the other players' attempts.
+This supports concealed opposition or all-versus-all scenarios without a separate team system.
+Secret actions can fail or be discovered: observable consequences may become public.
+Only the author receives the private response and secret-action dice during play, including
+when the author is the host. In History, select “Show only my secret actions and responses”
+to search earlier private results. Private History is cleared on server restart or when a new
+game starts. Export public history remains public-only.
+
+The server HTML transcript includes everyone's secret actions, responses and checks.
+Sharing it reveals those secrets afterward. The server operator and configured AI provider
+process the complete game context. AI prose can accidentally disclose information; this
+mode assumes players cooperate with the AI rather than trying to extract others' secrets.
+
 1. The host opens the game link, enters a character name and the host password,
    then describes the setting, characters and goal. Private guidance and a chance
    rule are optional.

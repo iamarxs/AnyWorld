@@ -391,6 +391,36 @@ results rather than full game transcripts. The benchmark script is the one track
 file under the otherwise ignored `benchmarks/` directory; generated JSON reports
 and other benchmark scripts remain ignored.
 
+#### Secret-action quality check
+
+This opt-in synthetic check uses the configured backend to exercise secret actions and their
+privacy across three rounds. It temporarily forces frequent compaction in its process and writes
+the private synthetic actions, results, dice, durable memory, usage and elapsed time to JSON.
+Review the generated prose for disclosures and contradictions; successful parsing alone is not a
+quality pass. This is a variable-output quality check, not a deterministic benchmark score.
+
+Run it from the repository root without starting the game server. It makes real inference calls;
+the required `--live` flag makes that explicit. Start the selected model server first, and use a
+different output filename for each run.
+
+Linux or macOS:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python -B -m benchmarks.check_secret_actions \
+  --live --output benchmarks/secret-actions-<model-name>.json
+```
+
+Windows PowerShell:
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = "1"
+.\venv\Scripts\python.exe -B -m benchmarks.check_secret_actions `
+  --live --output benchmarks\secret-actions-<model-name>.json
+```
+
+The program closes its inference client on completion. Ctrl+C stops it; it does not start or stop
+the separately managed model server.
+
 ### AI model recommendation
 
 For a 16 GB NVIDIA GPU, the recommended local model is:
