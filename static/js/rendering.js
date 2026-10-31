@@ -1,6 +1,16 @@
 "use strict";
 let logBatch = null;
 
+function renderSecretResult(message) {
+    const payload = message.payload;
+    if (clientSession.renderedSecrets.has(payload.event_id)) return;
+    clientSession.renderedSecrets.add(payload.event_id);
+    if (payload.event_id === clientSession.privateCursor + 1) clientSession.privateCursor = payload.event_id;
+    const roll = Number.isInteger(payload.dice_result) ? ` (roll ${payload.dice_result}/100)` : "";
+    appendText(elements.log, `Private round ${payload.round_number}${roll}: ${payload.action}\n${payload.resolution}`,
+        "secret-entry");
+}
+
 function followingLatest(container) {
     return !Number.isFinite(container.scrollHeight) ||
         container.scrollHeight - container.scrollTop - container.clientHeight < 64;

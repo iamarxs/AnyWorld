@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Anyworld</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=24">
+  <link rel="stylesheet" href="/static/css/style.css?v=28">
   <link rel="icon" type="image/png" href="/static/favicon/favicon-96x96.png" sizes="96x96" />
   <link rel="shortcut icon" href="/static/favicon/favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png" />
@@ -41,8 +41,16 @@
         fetchpriority="high">
     </section>
     <form id="input-pane">
-      <input type="text" id="action-input" maxlength="4000" disabled autocomplete="off"
-        placeholder="Waiting for your turn..." aria-label="Your character action">
+      <div id="regular-action-controls">
+        <label for="action-input">Regular action (required)</label>
+        <input type="text" id="action-input" maxlength="4000" disabled autocomplete="off"
+          placeholder="Waiting for your turn..." aria-label="Your character action">
+      </div>
+      <div id="secret-action-controls" hidden>
+        <label for="secret-action-input">Secret action (optional, only you see the response)</label>
+        <input type="text" id="secret-action-input" maxlength="4000" autocomplete="off">
+      </div>
+      <button type="submit">Submit actions</button>
     </form>
   </main>
 
@@ -66,6 +74,9 @@
         <form id="scenario-form">
           <label for="scenario-input">Describe the setting, characters, and opening situation</label>
           <textarea id="scenario-input" maxlength="20000" required></textarea>
+          <label><input type="checkbox" id="secret-actions-enabled" aria-describedby="secret-actions-help"> Enable secret actions</label>
+          <p id="secret-actions-help">Each turn requires a regular action and allows an optional secret action.
+            Secret replies are visible only to the player taking the action. The full HTML log records everything.</p>
           <fieldset aria-describedby="chance-rule-tips">
             <legend>Chance-based event rule (optional)</legend>
             <p id="chance-rule-tips">Set the chance of an event happening and describe its effect.
@@ -158,11 +169,12 @@
     </div>
   </div>
 
-  <div id="history-modal" class="modal" role="dialog" aria-modal="true" aria-label="Public game history" hidden>
+  <div id="history-modal" class="modal" role="dialog" aria-modal="true" aria-label="Game history" hidden>
     <div class="modal-card">
       <button id="history-close" type="button">Close history</button>
-      <h2>Public game history</h2>
-      <form id="history-form"><input id="history-search" maxlength="200" aria-label="Search public history">
+      <h2>Game history</h2>
+      <label><input type="checkbox" id="private-history"> Show only my secret actions and responses</label>
+      <form id="history-form"><input id="history-search" maxlength="200" aria-label="Search history">
         <button type="submit">Search from beginning</button>
       </form>
       <div id="history-entries"></div>
@@ -179,14 +191,14 @@
   <button id="retry-round-button" type="button" hidden>Retry paused round</button>
   <button id="reclaim-button" type="button" hidden>Reclaim this player</button>
   <div id="connection-status" role="status">Connecting...</div>
-  <script src="/static/js/state.js?v=recovery-7"></script>
-  <script src="/static/js/identity.js?v=recovery-4"></script>
-  <script src="/static/js/rendering.js?v=recovery-5"></script>
+  <script src="/static/js/state.js?v=secret-6"></script>
+  <script src="/static/js/identity.js?v=secret-6"></script>
+  <script src="/static/js/rendering.js?v=secret-6"></script>
   <script src="/static/js/transport.js?v=recovery-4"></script>
   <script src="/static/js/accessibility.js?v=recovery-2"></script>
-  <script src="/static/js/journal.js?v=recovery-3"></script>
-  <script src="/static/js/scenarios.js?v=4"></script>
-  <script src="/static/js/app.js?v=recovery-9"></script>
+  <script src="/static/js/journal.js?v=secret-6"></script>
+  <script src="/static/js/scenarios.js?v=5"></script>
+  <script src="/static/js/app.js?v=secret-6"></script>
 </body>
 
 </html>

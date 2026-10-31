@@ -6,6 +6,10 @@ const clientSession = {
  scenarioSubmitting: false, lastStartedRound: 0, sessionId: null, cursor: 0,
  pendingAction: null, draftSessionId: null, replaced: false, replaying: false, roundNumber: null,
  renderedRounds: new Set(),
+ privateCursor: 0, secretActionsEnabled: false,
+ renderedSecrets: new Set(),
+ authenticatedOwner: null, draftClientId: null,
+ draftRoundNumber: null,
  replaySnapshot: null, liveEvents: [], historyCursor: 0, exportEvents: [],
 };
 const elements = {
@@ -40,6 +44,9 @@ const elements = {
     chatInput: document.getElementById("chat-input"),
     actionForm: document.getElementById("input-pane"),
     actionInput: document.getElementById("action-input"),
+    secretActionInput: document.getElementById("secret-action-input"),
+    secretActionControls: document.getElementById("secret-action-controls"),
+    secretActionsEnabled: document.getElementById("secret-actions-enabled"),
     dmThinking: document.getElementById("dm-thinking"),
     connectionStatus: document.getElementById("connection-status"),
     tokenUsage: document.getElementById("token-usage"),
@@ -50,6 +57,7 @@ const elements = {
     retryRoundButton: document.getElementById("retry-round-button"),
     reclaimButton: document.getElementById("reclaim-button"),
     historyButton: document.getElementById("history-button"),
+    privateHistory: document.getElementById("private-history"),
     historyModal: document.getElementById("history-modal"),
     historyClose: document.getElementById("history-close"),
     historySearch: document.getElementById("history-search"),

@@ -16,17 +16,20 @@ const scenarioLibrary = {
 
 function validScenario(entry) {
     return entry && typeof entry.name === "string" && entry.name.trim() &&
+        (entry.secretActionsEnabled === undefined || typeof entry.secretActionsEnabled === "boolean") &&
         entry.fields && scenarioFields.every((field) => typeof entry.fields[field] === "string") &&
         ["", "per_round", "condition"].includes(entry.fields.chanceCadence) &&
         ["", "shared", "per_player"].includes(entry.fields.chanceScope);
 }
 
 function currentScenario(name) {
-    return { name, fields: Object.fromEntries(scenarioFields.map((field) =>
+    return { name, secretActionsEnabled: elements.secretActionsEnabled.checked,
+        fields: Object.fromEntries(scenarioFields.map((field) =>
         [field, elements[field].value])) };
 }
 
 function loadScenario(entry) {
+    elements.secretActionsEnabled.checked = entry.secretActionsEnabled === true;
     for (const field of scenarioFields) elements[field].value = entry.fields[field];
     scenarioLibrary.name.value = entry.name;
 }

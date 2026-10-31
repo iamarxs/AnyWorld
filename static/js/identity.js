@@ -29,15 +29,22 @@ const storedId = readStored("sessionStorage", "artificialDungeonClientId");
 clientSession.clientId = storedId || createClientId();
 clientSession.savedAuth = readStoredObject("sessionStorage", "artificialDungeonAuth");
 const savedDraft = readStoredObject("sessionStorage", "artificialDungeonDraft");
+clientSession.draftClientId = savedDraft?.client_id || storedId;
+clientSession.draftRoundNumber = savedDraft?.round_number || savedDraft?.pending?.round_number || null;
 elements.actionInput.value = typeof savedDraft?.text === "string" ? savedDraft.text : "";
+elements.secretActionInput.value = typeof savedDraft?.secret === "string" ? savedDraft.secret : "";
 clientSession.pendingAction = savedDraft?.pending || null;
 clientSession.draftSessionId = savedDraft?.session_id || clientSession.pendingAction?.session_id || null;
 
 function saveDraft() {
     clientSession.draftSessionId = clientSession.sessionId;
+    clientSession.draftRoundNumber = clientSession.roundNumber;
     writeStored("sessionStorage", "artificialDungeonDraft", JSON.stringify({
         session_id: clientSession.draftSessionId,
+        client_id: clientSession.clientId,
+        round_number: clientSession.draftRoundNumber,
         text: elements.actionInput.value, pending: clientSession.pendingAction,
+        secret: elements.secretActionInput.value,
     }));
 }
 
@@ -46,6 +53,9 @@ function acceptAction(payload) {
     if (pending && payload.session_id === pending.session_id &&
         payload.round_number === pending.round_number && payload.action_id === pending.action_id) {
         if (elements.actionInput.value.trim() === pending.action) elements.actionInput.value = "";
+        if (elements.secretActionInput.value.trim() === (pending.secret_action || "")) {
+            elements.secretActionInput.value = "";
+        }
         clientSession.pendingAction = null;
         saveDraft();
     }

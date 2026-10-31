@@ -185,6 +185,44 @@ body {
 }
 #input-pane {
     grid-area: input;
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+}
+#regular-action-controls { min-width: 0; flex: 1; }
+#regular-action-controls label { display: none; }
+#secret-action-controls { flex: 1; min-width: 0; }
+#secret-action-controls input { width: 100%; box-sizing: border-box; }
+.secret-entry { border-left: 3px solid #bfa2ee; white-space: pre-wrap; }
+#grid-container:has(#secret-action-controls:not([hidden])) {
+    grid-template-rows: 3% minmax(0, 1fr) auto;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    padding: 0.5rem;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) > div {
+    flex: none;
+    width: 100%;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) label {
+    display: block;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) > button {
+    align-self: flex-end;
+}
+#grid-container:has(#secret-action-controls:not([hidden])) #action-input {
+    min-height: 0;
+    height: auto;
+    border: 1px solid var(--border);
+    border-radius: 0.65rem;
+}
+@media (max-width: 700px) {
+    #grid-container:has(#secret-action-controls:not([hidden])) {
+        grid-template-rows: 7% minmax(0, 1fr) 30% auto;
+    }
 }
 input,
 textarea,
