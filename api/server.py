@@ -294,10 +294,9 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
                             break
                         # History has its own bounded budget so catch-up/export cannot
                         # consume the player's chat/action allowance.
-                        history = (
-                            isinstance(raw_payload, dict)
-                            and raw_payload.get("event_type") == "journal_request"
-                        )
+                        history = isinstance(raw_payload, dict) and raw_payload.get(
+                            "event_type"
+                        ) in {"journal_request", "private_journal_request"}
                         budget = (
                             websocket.app.state.history_messages
                             if history
@@ -310,6 +309,12 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
                                     code="journal_rate_limited",
                                     retry_after_seconds=budget.retry_after(client_id),
                                     request=raw_payload.get("data", {}),
+                                    **(
+                                        {"request_event_type": "private_journal_request"}
+                                        if raw_payload.get("event_type")
+                                        == "private_journal_request"
+                                        else {}
+                                    ),
                                 )
                             await manager.send_socket(
                                 websocket, ServerEvent(type="error", payload=error)
@@ -363,10 +368,17 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
                     if (
                         authenticated
                         and isinstance(raw_payload, dict)
-                        and raw_payload.get("event_type") == "journal_request"
+                        and raw_payload.get("event_type")
+                        in {"journal_request", "private_journal_request"}
                     ):
                         error.update(
-                            code="journal_request_failed", request=raw_payload.get("data", {})
+                            code="journal_request_failed",
+                            request=raw_payload.get("data", {}),
+                            **(
+                                {"request_event_type": "private_journal_request"}
+                                if raw_payload.get("event_type") == "private_journal_request"
+                                else {}
+                            ),
                         )
                     await manager.send_socket(websocket, ServerEvent(type="error", payload=error))
                     if not authenticated and attempts >= settings.server.max_auth_attempts:

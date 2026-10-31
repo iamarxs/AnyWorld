@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from core.config import settings
-from core.schemas import ClientPayload, ServerEvent, StructuredChanceRule
+from core.schemas import ClientPayload, ServerEvent, StructuredChanceRule, ScenarioInput
 from logic.dice import combine_private_guidance
 from logic.models import GameState, Player
 from logic.validation import clean_optional_text, clean_text
@@ -175,6 +175,7 @@ class LobbyMixin:
     ) -> None:
         """Accept the host's scenario and launch its preparation job."""
         scenario = clean_text(data.get("scenario"), "scenario", 20_000)
+        secret_actions_enabled = ScenarioInput.model_validate(data).secret_actions_enabled
         guidance = clean_optional_text(data.get("guidance"), "guidance", 5_000)
         rule = (
             StructuredChanceRule.model_validate(data["chance_rule"])
@@ -198,6 +199,7 @@ class LobbyMixin:
                     private_guidance,
                     rule,
                     freeform_guidance=guidance,
+                    secret_actions_enabled=secret_actions_enabled,
                 ),
                 GameState.SCENARIO_INJECTION,
             )
@@ -211,9 +213,11 @@ class LobbyMixin:
         rule: StructuredChanceRule | None = None,
         *,
         freeform_guidance: str = "",
+        secret_actions_enabled: bool = False,
     ) -> None:
         """Generate only the title and open the lobby for players."""
         self.resolver.set_genesis(scenario, guidance)
+        self.resolver.configure_secret_actions(secret_actions_enabled)
         self.resolver.configure_chance_rule(rule)
         await self.resolver.prepare_chance_rule()
         title = await self.resolver.generate_scenario_title()
@@ -225,13 +229,18 @@ class LobbyMixin:
                 self.private_guidance = guidance
                 self.freeform_guidance = freeform_guidance
                 self.chance_rule = rule
+                self.secret_actions_enabled = secret_actions_enabled
                 self.scenario_title = title
                 self.state = GameState.AWAITING_PLAYERS
             await self.sender.send_personal(
                 client_id,
                 ServerEvent(
                     type="scenario_ready",
-                    payload={"title": self.scenario_title, "original_scenario": scenario},
+                    payload={
+                        "title": self.scenario_title,
+                        "original_scenario": scenario,
+                        "secret_actions_enabled": self.secret_actions_enabled,
+                    },
                 ),
             )
             LOGGER.info("Scenario title ready; lobby accepting players")
@@ -268,6 +277,7 @@ class LobbyMixin:
                     opening_scenario=self.original_scenario,
                     private_guidance=self.freeform_guidance,
                     chance_rule=self.chance_rule,
+                    secret_actions_enabled=self.secret_actions_enabled,
                 )
                 async with self.lock:
                     if not self._job_current(epoch):
@@ -336,6 +346,12 @@ class LobbyMixin:
         """Build the reconnect snapshot for an authenticated player."""
         return {
             "client_id": player.client_id,
+            "secret_actions_enabled": self.secret_actions_enabled,
+            "latest_private_event_id": (
+                self.private_journals[player.client_id].cursor
+                if player.client_id in self.private_journals
+                else 0
+            ),
             "session_id": self.session_id,
             "latest_event_id": self.journal.cursor,
             "latest_round": self.latest_round,

@@ -25,9 +25,18 @@ class Participant:
 class RoundActions(dict[str, str]):
     """Untrusted attempts with separately owned server presence metadata."""
 
-    def __init__(self, actions: dict[str, str], presence: dict[str, Participant]):
+    def __init__(
+        self,
+        actions: dict[str, str],
+        presence: dict[str, Participant],
+        secret_actions: dict[str, str] | None = None,
+    ):
         super().__init__(actions)
         self.presence = dict(presence)
+        self.secret_actions = dict(secret_actions or {})
+        self.secret_dice: dict[str, int] = {}
+        if not self.secret_actions.keys() <= self.keys():
+            raise ValueError("Secret actions require a participating player.")
 
 
 @dataclass(slots=True)
@@ -38,6 +47,8 @@ class PendingRound:
     dice: dict[str, int] | None = None
     hidden: set[str] = field(default_factory=set)
     chance_events: list[ChanceEventResult] = field(default_factory=list)
+    secret_actions: dict[str, str] = field(default_factory=dict)
+    secret_dice: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +156,7 @@ class ResolutionManager(Protocol):
     def commit_resolution(self, prepared: PreparedResolution) -> None: ...
 
     def configure_chance_rule(self, rule: StructuredChanceRule | None) -> None: ...
+    def configure_secret_actions(self, enabled: bool) -> None: ...
 
     async def close(self) -> None:
         """Release backend resources."""

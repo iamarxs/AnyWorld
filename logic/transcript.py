@@ -31,6 +31,7 @@ class GameTranscript:
         private_guidance: str = "",
         *,
         chance_rule: StructuredChanceRule | None = None,
+        secret_actions_enabled: bool = False,
     ) -> None:
         """Archive the host scenario and private guidance before the opening state."""
         safe_title = re.sub(r"[^\w\s-]", "", title).strip().replace(" ", "_")[:80]
@@ -112,6 +113,7 @@ dt.player-color-2{{color:#56d364}}dt.player-color-3{{color:#ff7b72}}
 dt.player-color-4{{color:#d2a8ff}}dt.player-color-5{{color:#f2cc60}}
 dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
 </style></head><body><header><h1>Anyworld - {escape(title)}</h1>
+<p>Secret actions: {'enabled' if secret_actions_enabled else 'disabled'}</p>
 {scenario_html}{guidance_html}<h2>Opening scenario</h2>
 <p class="state">{escape(initial_state)}</p></header><main>
 """
@@ -166,6 +168,9 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
         player_colors: dict[str, int] | None = None,
         hidden_dice_results: dict[str, int] | None = None,
         chance_events: list[ChanceEventResult] | None = None,
+        secret_actions: dict[str, str] | None = None,
+        secret_resolutions: dict[str, str] | None = None,
+        secret_dice_results: dict[str, int] | None = None,
     ) -> None:
         """Append a resolved round's actions, dice and results."""
         if player_colors is None:
@@ -200,11 +205,27 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
                 '<div class="dice-rolls"><h3>Private percentage events</h3>'
                 f"<dl>{event_items}</dl></div>"
             )
+        secret_section = ""
+        secret_section += self._render_dice_section(
+            secret_dice_results, title="Secret-action checks", player_colors=player_colors
+        )
+        for title, entries in (
+            ("Secret actions", secret_actions),
+            ("Author-only outcomes", secret_resolutions),
+        ):
+            if entries:
+                items = "".join(
+                    f"<dt{self._color_attribute(name, player_colors)}>{escape(name)}</dt>"
+                    f"<dd>{escape(text)}</dd>"
+                    for name, text in entries.items()
+                )
+                secret_section += f"<h3>{title}</h3><dl>{items}</dl>"
         section = f"""<article><h2>Round {number}</h2>
 <h3>Player actions</h3><dl>{actions_html}</dl>
 {dice_section}
 {private_section}
 {event_section}
+{secret_section}
 <h3>Results</h3><dl>{results_html}</dl><h3>Resulting state</h3>
 <p class="state">{escape(resolution.global_narrative)}</p></article>
 """

@@ -25,6 +25,7 @@ class ClientPayload(StrictModel):
         "new_game",
         "retry_round",
         "journal_request",
+        "private_journal_request",
     ]
     data: dict[str, Any]
 
@@ -48,6 +49,8 @@ class ServerEvent(StrictModel):
         "token_usage",
         "journal_page",
         "action_accepted",
+        "secret_result",
+        "private_journal_page",
     ]
     payload: dict[str, Any]
 
@@ -127,6 +130,12 @@ class DicePlan(StrictModel):
     chance_events: list[ChanceEvent] = Field(default_factory=list, max_length=100)
 
 
+class SecretDicePlan(DicePlan):
+    """Separate uncertainty decisions for submitted secret attempts."""
+
+    secret_rolls: dict[str, bool]
+
+
 class ContextSummary(StrictModel):
     """Structured memory retained after older round history is compacted."""
 
@@ -141,6 +150,12 @@ class RoundResolution(StrictModel):
 
     player_resolutions: dict[str, str]
     global_narrative: str
+
+
+class SecretRoundResolution(RoundResolution):
+    """Joint resolution whose private outcomes must never enter public payloads."""
+
+    secret_resolutions: dict[str, str]
 
 
 class ScenarioTitle(StrictModel):
@@ -175,13 +190,21 @@ class ChatInput(StrictModel):
 
 class ActionInput(StrictModel):
     action: str = Field(min_length=1, max_length=4000)
+    secret_action: str = Field(default="", max_length=4000)
     action_id: str | None = Field(default=None, min_length=1, max_length=64)
     session_id: str | None = Field(default=None, max_length=36)
     round_number: int | None = Field(default=None, ge=1)
 
+    @model_validator(mode="after")
+    def regular_action_required(self):
+        if not self.action.strip():
+            raise ValueError("A regular action is required.")
+        return self
+
 
 class ScenarioInput(StrictModel):
     scenario: str = Field(min_length=1, max_length=20000)
+    secret_actions_enabled: bool = False
     guidance: str = Field(default="", max_length=5000)
     chance_rule: StructuredChanceRule | None = None
 
@@ -200,5 +223,6 @@ def validate_client_data(payload: ClientPayload) -> None:
         "action": ActionInput,
         "scenario_init": ScenarioInput,
         "journal_request": JournalInput,
+        "private_journal_request": JournalInput,
     }.get(payload.event_type, StrictModel)
     schema.model_validate(payload.data)

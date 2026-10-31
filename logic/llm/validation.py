@@ -6,7 +6,13 @@ from html import unescape
 
 from pydantic import BaseModel
 
-from core.schemas import ContextSummary, DicePlan, RoundResolution, ChanceEventResult
+from core.schemas import (
+    ContextSummary,
+    DicePlan,
+    RoundResolution,
+    ChanceEventResult,
+    SecretRoundResolution,
+)
 from .errors import LLMResolutionError
 from logic.dice import non_percentage_guidance_lines
 
@@ -34,6 +40,11 @@ def check_semantics(result: BaseModel, names: tuple[str, ...] | None) -> None:
         for text in (
             result.global_narrative,
             *result.player_resolutions.values(),
+            *(
+                result.secret_resolutions.values()
+                if isinstance(result, SecretRoundResolution)
+                else ()
+            ),
         ):
             # Inspect decoded entities too, but retain the original output. Stripping
             # arbitrary tags could erase an entire malformed outcome such as <I/O Error: ...>.

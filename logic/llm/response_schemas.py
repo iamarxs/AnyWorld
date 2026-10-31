@@ -4,9 +4,16 @@ import json
 from functools import lru_cache
 from typing import Any
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, create_model, model_validator
 
-from core.schemas import ChanceEvent, ContextSummary, DicePlan, RoundResolution
+from core.schemas import (
+    ChanceEvent,
+    ContextSummary,
+    DicePlan,
+    RoundResolution,
+    SecretRoundResolution,
+    SecretDicePlan,
+)
 
 
 @lru_cache(maxsize=32)
@@ -16,15 +23,16 @@ def participant_schema(
     allow_hidden: bool = False,
     provider: str = "compatible",
     private_sources: tuple[str, ...] | None = None,
+    secret_names: tuple[str, ...] = (),
 ) -> type[BaseModel]:
     """Constrain generated object keys to the actual party, including empty openings."""
     field = (
         "rolls"
-        if base is DicePlan
-        else "player_resolutions" if base is RoundResolution else "player_states"
+        if issubclass(base, DicePlan)
+        else "player_resolutions" if issubclass(base, RoundResolution) else "player_states"
     )
-    value = bool if base is DicePlan else str
-    kind = "boolean" if base is DicePlan else "string"
+    value = bool if issubclass(base, DicePlan) else str
+    kind = "boolean" if issubclass(base, DicePlan) else "string"
     fields = {
         field: (
             dict[str, value],
@@ -40,7 +48,7 @@ def participant_schema(
             ),
         )
     }
-    if base is DicePlan:
+    if issubclass(base, DicePlan):
         fields["chance_events"] = (
             list[ChanceEvent],
             Field(max_length=0),
@@ -76,11 +84,58 @@ def participant_schema(
                 }
             ),
         )
-    elif base is RoundResolution and names:
+    elif issubclass(base, RoundResolution) and names:
         fields["global_narrative"] = (str, Field(min_length=1))
     elif base is ContextSummary:
         fields["world_state"] = (str, Field(min_length=1))
-    schema = create_model(base.__name__, __base__=base, **fields)
+    validators = {}
+    if issubclass(base, SecretDicePlan):
+        if not set(secret_names) <= set(names):
+            raise ValueError("Secret check owners must be participants.")
+        fields["secret_rolls"] = (
+            dict[str, bool],
+            Field(
+                json_schema_extra={
+                    "properties": {name: {"type": "boolean"} for name in secret_names},
+                    "required": list(secret_names),
+                    "additionalProperties": False,
+                }
+            ),
+        )
+
+        @model_validator(mode="after")
+        def validate_secret_checks(result):
+            if set(result.secret_rolls) != set(secret_names):
+                raise ValueError("Secret checks must exactly match secret submitters.")
+            return result
+
+        validators["validate_secret_checks"] = validate_secret_checks
+    if issubclass(base, SecretRoundResolution):
+        if not set(secret_names) <= set(names):
+            raise ValueError("Secret recipients must be participating players.")
+        fields["secret_resolutions"] = (
+            dict[str, str],
+            Field(
+                json_schema_extra={
+                    "properties": {
+                        name: {"type": "string", "minLength": 1} for name in secret_names
+                    },
+                    "required": list(secret_names),
+                    "additionalProperties": False,
+                }
+            ),
+        )
+
+        @model_validator(mode="after")
+        def validate_secret_recipients(result):
+            if set(result.secret_resolutions) != set(secret_names) or any(
+                not text.strip() for text in result.secret_resolutions.values()
+            ):
+                raise ValueError("Secret outcomes must exactly match submitted secret actions.")
+            return result
+
+        validators["validate_secret_recipients"] = validate_secret_recipients
+    schema = create_model(base.__name__, __base__=base, __validators__=validators, **fields)
     if provider == "openai":
         original_model_json_schema = schema.model_json_schema
 

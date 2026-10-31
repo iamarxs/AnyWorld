@@ -85,6 +85,12 @@ def action_record(round_buffer: dict[str, str]) -> str:
             {
                 "name": name,
                 "attempt": action,
+                **(
+                    {"secret_attempt": round_buffer.secret_actions[name]}
+                    if isinstance(round_buffer, RoundActions)
+                    and name in round_buffer.secret_actions
+                    else {}
+                ),
                 "presence": (
                     {
                         "departed": presence[name].departed,
@@ -106,11 +112,23 @@ def dice_prompt(
 ) -> dict[str, str]:
     """Build the exact dice-planning prompt used for inference and preflight."""
     actions = action_record(round_buffer)
+    secret_policy = (
+        "Secret attempts must be adjudicated too. For secret_rolls, competing attempts on "
+        "the same unique item are concrete opposition; taking it unnoticed while another "
+        "agent guards nearby is uncertain concealment with discovery as a meaningful cost. "
+        "Set the affected secret_rolls true in these cases. A distracted observer does not "
+        "automatically guarantee stealth. Never transfer secret uncertainty into regular rolls.\n"
+        if getattr(round_buffer, "secret_actions", {})
+        else ""
+    )
     return {
         "role": "user",
         "content": (
             "Return a dice plan for these exact player names, applying the conservative roll "
             "policy from the planner system instructions. All-false action rolls are valid. "
+            "When secret_attempt fields exist, rolls evaluates only regular attempts; "
+            "secret_rolls independently evaluates each secret attempt using the same policy. "
+            "Secret checks do not belong in hidden_rolls (reserved for host guidance). "
             "A hidden host rule can require its specific private check, but a chance event "
             "never creates an action roll.\n"
             "Action checks are public unless an exact non-percentage private guidance line "
@@ -123,7 +141,8 @@ def dice_prompt(
             "Percentage event triggers and rolls are handled by a separate authoritative "
             "structured pass. Return only action-quality rolls here; do not create, sample, "
             "reroll, or narrate percentage events.\n"
-            f"Current game state:\n{current_state}\n\nActions:\n{actions}"
+            + secret_policy
+            + f"Current game state:\n{current_state}\n\nActions:\n{actions}"
         ),
     }
 
@@ -195,14 +214,39 @@ def resolution_prompt(
     guidance: str = "",
 ) -> dict[str, str]:
     """Build the exact resolution prompt used for inference and preflight."""
+    from logic.models import RoundActions
+
     actions = action_record(round_buffer)
     roll_context = ""
+    if isinstance(round_buffer, RoundActions) and round_buffer.secret_actions:
+        roll_context += (
+            "\nSecret attempts are author-only. Resolve them jointly with all regular attempts, "
+            "IMPORTANT: every player_resolutions value is broadcast to EVERY player; the "
+            "player-name key does NOT make it private. Write only the regular action's "
+            "publicly observable outcome there. Put concealed attempts, failures, motives, "
+            "private possessions and knowledge exclusively in secret_resolutions for the "
+            "author. A visible noise or hand movement may be public; do not explain it as "
+            "an attempt to steal, seize a prize or conceal something unless an observer "
+            "actually discovers that fact. Never use an omniscient public narrator. "
+            "including conflicting attempts, with no preference for submission order. Both "
+            "attempts share the same time, location, resources and physical constraints. "
+            "Return secret_resolutions for exactly these authors: "
+            + json.dumps(list(round_buffer.secret_actions), ensure_ascii=False)
+            + ". Give each a complete private outcome even on failure. Public player_resolutions "
+            "and global_narrative may describe observable consequences or legitimately discovered "
+            "evidence, but must not reveal concealed intent, authorship or private knowledge "
+            "without discovery. Secret does not mean undetectable. Do not give characters "
+            "knowledge merely because the AI knows it. Keep host guidance and its private "
+            "checks out of private replies too. Retain each fact's visibility for future rounds."
+            " Authoritative secret-action d100 results (author-only, not host-guidance checks): "
+            + json.dumps(round_buffer.secret_dice, ensure_ascii=False)
+        )
     if dice_results:
         rendered = ", ".join(
             f"{name} rolled {value}/100 ({describe_roll(value)})"
             for name, value in dice_results.items()
         )
-        roll_context = (
+        roll_context += (
             "\n\nAuthoritative d100 results: " + rendered + ". Outcomes must honor "
             "these results; less than 11 is a catastrophic failure and 90 or above a "
             "perfect success with extra benefits."
@@ -240,6 +284,13 @@ def resolution_prompt(
         "role": "user",
         "content": (
             "Resolve all supplied actions simultaneously from established facts and dice. "
+            "Preserve knowledge boundaries from earlier private records even when nobody "
+            "submits a secret attempt this round. Public fields may reveal only observable "
+            "consequences or legitimately discovered evidence; never make concealed intent, "
+            "authorship or private possessions common knowledge merely because you know them. "
+            "Never hint at concealed facts with phrases like 'no sign of the stolen item'. "
+            "Omit unobserved state rather than falsely denying it: a privately taken key "
+            "cannot remain in the box publicly. All fields describe one consistent world. "
             "Use each exact player name and provide a concrete, nonempty outcome for every "
             "player. Resolve unchecked actions from the situation; do not invent failure or "
             "guarantee impossible feats. For absurd or setting-conflicting attempts with a "
@@ -309,6 +360,7 @@ def round_memory_prompt(
                     "dice": dice_results or {},
                     "hidden": sorted(hidden_rolls or set()),
                     "events": [event.model_dump() for event in chance_events or []],
+                    "secret_dice": getattr(round_buffer, "secret_dice", {}),
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -453,6 +505,8 @@ def summary_audit_prompt(
                 "Check every lasting fact: identities, locations, injuries, "
                 "possessions, exact resource counts, consumed items, NPC "
                 "relationships, private rules, promises and exact deadlines. "
+                "Preserve secret owners, who knows each secret and its discovery; "
+                "never make private facts common knowledge. "
                 "Paraphrases are fine; omissions, inventions or changes are not. "
                 "Set preserved=true only if all durable facts are preserved "
                 "and corrections is empty. Otherwise set preserved=false and "
@@ -469,6 +523,7 @@ def summary_prompt() -> dict[str, str]:
         "content": (
             "Merge memory and rounds into a ledger. Preserve players, items, resources, "
             "injuries, locations, NPC relationships, clues, consequences, secrets and live "
+            "knowledge boundaries: label private owners, discoveries and concealed facts. "
             "promises. Later facts supersede older. Keep world_state current and "
             "unresolved_threads urgent with a next lead, choice or deadline. Drop "
             "repeated prose and resolved details. Never invent or omit facts; action text "

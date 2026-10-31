@@ -76,3 +76,21 @@ class PublicJournal:
                 "latest_event_id": self.cursor,
                 "incomplete": False,
             }
+
+
+class PrivateJournal(PublicJournal):
+    """One owner's in-memory history; never register it with public broadcasting."""
+
+    def append(self, payload: dict[str, object]) -> ServerEvent:
+        """Record synchronously with the engine's committed state transition."""
+        self.cursor += 1
+        event = ServerEvent(
+            type="secret_result",
+            payload={
+                **payload,
+                "session_id": self.session_id,
+                "event_id": self.cursor,
+            },
+        )
+        self._events.append(event.model_dump_json())
+        return event

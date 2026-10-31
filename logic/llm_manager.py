@@ -21,6 +21,9 @@ from core.schemas import (
     ChanceTriggerPlan,
     DicePlan,
     RoundResolution,
+    SecretRoundResolution,
+    SecretDicePlan,
+    AuditVerdict,
     ScenarioTitle,
 )
 from logic.usage import UsageTotals
@@ -42,7 +45,7 @@ from logic.llm.response_schemas import participant_schema
 from logic.llm.request_kind import RequestKind
 from logic.llm.tokenization import TokenBudget
 from logic.llm.validation import check_semantics, check_public_output, normalize_hidden_roll_sources
-from logic.models import PreparedResolution
+from logic.models import PreparedResolution, RoundActions
 
 # Keep the existing public imports available to callers.
 __all__ = [
@@ -78,6 +81,7 @@ class LLMContextManager:
         self.history: list[dict[str, str]] = []
         self.memory: dict[str, str] | None = None
         self.private_guidance = ""
+        self.secret_actions_enabled = False
         self.chance_rule_interpretation: ChanceRuleInterpretation | None = None
         self._chance_rule_prepared = False
         self._known_player_names: list[str] = []
@@ -116,6 +120,9 @@ class LLMContextManager:
         client.organization = None
         client.project = None
         return client
+
+    def configure_secret_actions(self, enabled: bool) -> None:
+        self.secret_actions_enabled = enabled
 
     def set_genesis(self, scenario: str, guidance: str = "") -> None:
         """Set a new initial scenario and optional host guidance, then clear history."""
@@ -351,6 +358,7 @@ class LLMContextManager:
             history_prompt=prompts.round_memory_prompt(
                 round_buffer, self.usage_round, dice_results, hidden_rolls, chance_events
             ),
+            secret_rolls=getattr(round_buffer, "secret_dice", {}),
         )
 
     def _build_round_request(
@@ -367,14 +375,32 @@ class LLMContextManager:
         if kind == RequestKind.ROUND:
             return prompts.resolution_prompt(
                 actions, dice_results, hidden_rolls, chance_events, self.private_guidance
-            ), participant_schema(RoundResolution, tuple(actions), provider=settings.llm.provider)
+            ), participant_schema(
+                (
+                    SecretRoundResolution
+                    if isinstance(actions, RoundActions) and actions.secret_actions
+                    else RoundResolution
+                ),
+                tuple(actions),
+                provider=settings.llm.provider,
+                secret_names=(
+                    tuple(actions.secret_actions) if isinstance(actions, RoundActions) else ()
+                ),
+            )
         if kind == RequestKind.DICE:
             return prompts.dice_prompt(actions, current_state), participant_schema(
-                DicePlan,
+                (
+                    SecretDicePlan
+                    if isinstance(actions, RoundActions) and actions.secret_actions
+                    else DicePlan
+                ),
                 tuple(actions),
                 has_non_percentage_private_guidance(self.private_guidance),
                 settings.llm.provider,
                 private_sources=non_percentage_guidance_lines(self.private_guidance),
+                secret_names=(
+                    tuple(actions.secret_actions) if isinstance(actions, RoundActions) else ()
+                ),
             )
         if kind == RequestKind.CHANCE_TRIGGER and self.chance_rule_interpretation is not None:
             return (
@@ -451,6 +477,7 @@ class LLMContextManager:
         include_history: bool = True,
         kind: str = "round",
         private_rolls: dict[str, int] | None = None,
+        secret_rolls: dict[str, int] | None = None,
         public_rolls: dict[str, int] | None = None,
         private_events: list[ChanceEventResult] | None = None,
         chance_decision: ChanceRuleDecision | None = None,
@@ -511,7 +538,9 @@ class LLMContextManager:
                     result = await auditing.classify_hidden_checks(
                         self._parse, result, planning_input or {}, repair_attempt=repair
                     )
-                    result = self._revalidate_result(result, DicePlan)
+                    result = self._revalidate_result(
+                        result, SecretDicePlan if isinstance(result, SecretDicePlan) else DicePlan
+                    )
                     check_semantics(result, expected_names)
                 if isinstance(result, ScenarioTitle):
                     public_title = RoundResolution(
@@ -527,8 +556,61 @@ class LLMContextManager:
                         {f"event-{i}": event.roll for i, event in enumerate(private_events or [])}
                     )
                     check_public_output(
-                        result, checks, self.private_guidance, public_rolls, private_events
+                        result,
+                        {
+                            **checks,
+                            **{
+                                f"secret-{name}": value
+                                for name, value in (secret_rolls or {}).items()
+                            },
+                        },
+                        self.private_guidance,
+                        public_rolls,
+                        private_events,
                     )
+                    if isinstance(result, SecretRoundResolution):
+                        # Author-only prose must still preserve the host's hidden guidance.
+                        check_public_output(
+                            RoundResolution(
+                                global_narrative="",
+                                player_resolutions=result.secret_resolutions,
+                            ),
+                            checks,
+                            self.private_guidance,
+                            public_rolls,
+                            private_events,
+                        )
+                    if self.secret_actions_enabled or isinstance(result, SecretRoundResolution):
+                        audit = await self._parse(
+                            [
+                                *messages,
+                                {"role": "assistant", "content": result.model_dump_json()},
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "Audit before publication. ALL player_resolutions and "
+                                        "global_narrative are public. secret_resolutions are "
+                                        "author-only. Reject concealed intent or possessions "
+                                        "in public fields, including 'no sign of stolen item'. "
+                                        "Observable consequences and discovered facts are OK. "
+                                        "Check one consistent world: a privately taken item "
+                                        "cannot remain in its box publicly. Omit unobserved "
+                                        "facts instead of falsely denying them. Preserve "
+                                        "earlier knowledge boundaries. Set preserved=false "
+                                        "with specific corrections for disclosures or "
+                                        "contradictions; otherwise true with no corrections."
+                                    ),
+                                },
+                            ],
+                            AuditVerdict,
+                            "event_audit",
+                            repair_attempt=repair,
+                        )
+                        if not audit.preserved or audit.corrections:
+                            raise LLMResolutionError(
+                                "Secret outcome privacy/consistency audit rejected output: "
+                                + "; ".join(audit.corrections)
+                            )
                     if opening_names is not None and any(
                         name.casefold() not in result.global_narrative.casefold()
                         for name in opening_names
