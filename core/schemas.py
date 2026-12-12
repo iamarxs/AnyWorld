@@ -247,6 +247,29 @@ class AuditVerdict(StrictModel):
     preserved: bool
     corrections: list[str] = Field(default_factory=list)
 
+    @property
+    def actionable_corrections(self) -> list[str]:
+        """Only exact no-op placeholders are non-actionable, never substantive findings."""
+        placeholders = {
+            "",
+            "none",
+            "no corrections",
+            "no corrections needed",
+            "no corrections required",
+            "no corrections necessary",
+        }
+        return [
+            text
+            for text in self.corrections
+            if text.strip().casefold().rstrip(".").strip() not in placeholders
+        ]
+
+    @model_validator(mode="after")
+    def normalize_positive_verdict(self):
+        if self.preserved and not self.actionable_corrections:
+            self.corrections = []
+        return self
+
 
 class AuthInput(StrictModel):
     name: str = Field(min_length=1, max_length=40)

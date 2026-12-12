@@ -16,7 +16,11 @@ from core.schemas import (
     StructuredChanceRule,
 )
 from .errors import LLMResolutionError, PrivacyDisclosureError
-from logic.dice import non_percentage_guidance_lines, structured_rule_text
+from logic.dice import (
+    freeform_guidance_for_rule,
+    non_percentage_guidance_lines,
+    structured_rule_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -171,15 +175,10 @@ def check_public_output(
     """
     text = _narrative_text(result)
     normalized = _normalize(text)
-    protected_guidance = guidance
+    protected_guidance = freeform_guidance_for_rule(guidance, chance_rule)
     mechanics_fragments = set()
     if chance_rule is not None:
         serialized = structured_rule_text(chance_rule)
-        # Remove exactly the canonical structured rule, not guessed lines or quoted text.
-        if guidance == serialized:
-            protected_guidance = ""
-        elif guidance.endswith("\n" + serialized):
-            protected_guidance = guidance[: -len(serialized) - 1]
         mechanics = serialized.removesuffix(f"; effect: {chance_rule.effect}")
         mechanics_fragments.add(_normalize(mechanics))
         for label, value in (
