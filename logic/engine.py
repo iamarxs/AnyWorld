@@ -629,12 +629,20 @@ class GameEngine(LobbyMixin):
             except ValueError as exc:
                 raise LLMResolutionError(str(exc)) from exc
             pending.hidden = set(plan.hidden_rolls)
+            pending.secret_checks = (
+                {name: check.model_copy(deep=True) for name, check in plan.secret_checks.items()}
+                if isinstance(plan, SecretDicePlan)
+                else {}
+            )
             pending.chance_events = [roll_chance(event) for event in chance_events]
             pending.dice = {name: roll_d100() for name, required in plan.rolls.items() if required}
             pending.secret_dice = {
                 name: roll_d100() for name, required in secret_rolls.items() if required
             }
         llm_actions.secret_dice = dict(pending.secret_dice)
+        llm_actions.secret_checks = {
+            name: check.model_copy(deep=True) for name, check in pending.secret_checks.items()
+        }
         if self.private_guidance:
             LOGGER.info(
                 "Private guidance checks round=%d generation=%d reused=%s rolls=%s",
@@ -670,7 +678,10 @@ class GameEngine(LobbyMixin):
             raise LLMResolutionError("Invalid secret resolution recipients or empty outcome.")
         if (
             set(resolution.player_resolutions) != set(llm_actions)
-            or not resolution.global_narrative.strip()
+            or (
+                not resolution.global_narrative.strip()
+                and not isinstance(resolution, SecretRoundResolution)
+            )
             or any(not text.strip() for text in resolution.player_resolutions.values())
         ):
             raise LLMResolutionError("Invalid resolution participants or empty narrative.")
@@ -720,7 +731,9 @@ class GameEngine(LobbyMixin):
                             player.departure_pending = False
                         if participant.returned:
                             player.return_pending = False
-                self.current_scenario_state = resolution.global_narrative
+                self.current_scenario_state = (
+                    resolution.global_narrative or self.current_scenario_state or ""
+                )
                 self.round_buffer.clear()
                 self.secret_buffer.clear()
                 self.turn_queue = deque(self.join_order)

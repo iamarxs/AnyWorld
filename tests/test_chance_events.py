@@ -651,8 +651,8 @@ def test_single_rule_occurrences_survive_retry(tmp_path, monkeypatch, failed_att
         assert [result.roll for result in received[1]] == [1, 100]
         assert [result.occurred for result in received[1]] == [True, False]
         archive = engine.transcript.path.read_text(encoding="utf-8")
-        for roll in (1, 100):
-            assert f"roll {roll}/100" in archive
+        assert "roll 1/100" in archive
+        assert "roll 100/100" not in archive
         assert sender.events_of_type("state_update")[-1].payload["dice_results"] == {}
         await engine.shutdown()
 

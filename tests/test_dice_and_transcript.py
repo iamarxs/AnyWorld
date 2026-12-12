@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from core.schemas import RoundResolution, StructuredChanceRule
+from core.schemas import ChanceEvent, ChanceEventResult, RoundResolution, StructuredChanceRule
 from logic import dice
 from logic.transcript import GameTranscript
 
@@ -154,5 +154,83 @@ def test_private_transcript_sections_escape_content_and_omit_empty_sections(tmp_
         await empty.start("No secrets", "Opening")
         assert "Private DM guidance" not in empty.path.read_text(encoding="utf-8")
         assert GameTranscript._render_dice_section({}) == ""
+
+    asyncio.run(run())
+
+
+def test_disabled_secret_actions_never_enter_transcript(tmp_path):
+    async def run():
+        transcript = GameTranscript(tmp_path)
+        await transcript.start(
+            "No secrets",
+            "Opening",
+            private_messages={"Alice": "START_SECRET_SENTINEL"},
+        )
+        await transcript.append_round(
+            1,
+            {"Alice": "Wait"},
+            RoundResolution(global_narrative="Quiet.", player_resolutions={"Alice": "Waits."}),
+            secret_actions={"Alice": "ACTION_SECRET_SENTINEL"},
+            secret_resolutions={"Alice": "OUTCOME_SECRET_SENTINEL"},
+            secret_dice_results={"Alice": 37},
+        )
+        content = transcript.path.read_text(encoding="utf-8")
+        assert "START_SECRET_SENTINEL" not in content
+        assert "ACTION_SECRET_SENTINEL" not in content
+        assert "OUTCOME_SECRET_SENTINEL" not in content
+        assert "Secret-action checks" not in content
+        await transcript.finalize()
+
+    asyncio.run(run())
+
+
+def test_transcript_includes_start_messages_and_only_triggered_events(tmp_path):
+    async def run():
+        transcript = GameTranscript(tmp_path)
+        await transcript.start(
+            "Salem",
+            "The town gathers.",
+            private_messages={"Alice": "You are the Witch & know <the sign>.", "Bob": ""},
+            secret_actions_enabled=True,
+        )
+        await transcript.append_round(
+            1,
+            {"Alice": "Wait"},
+            RoundResolution(
+                global_narrative="A bell rings.", player_resolutions={"Alice": "Waits."}
+            ),
+            secret_actions={"Alice": "Ask privately"},
+            secret_resolutions={"Alice": "You are still the Witch."},
+            chance_events=[
+                ChanceEventResult(
+                    event=ChanceEvent(
+                        source_rule="A crow circles the tower.",
+                        trigger="per_round",
+                        occurrence="shared",
+                        chance_percent=50,
+                    ),
+                    roll=20,
+                    occurred=True,
+                ),
+                ChanceEventResult(
+                    event=ChanceEvent(
+                        source_rule="The candles flicker.",
+                        trigger="per_round",
+                        occurrence="shared",
+                        chance_percent=50,
+                    ),
+                    roll=80,
+                    occurred=False,
+                ),
+            ],
+        )
+        content = transcript.path.read_text(encoding="utf-8")
+        assert "You are the Witch &amp; know &lt;the sign&gt;." in content
+        assert "Bob" not in content
+        assert content.count('class="private-events"') >= 3
+        assert "A crow circles the tower." in content
+        assert "The candles flicker." not in content
+        assert "Secret actions" in content and "Author-only outcomes" in content
+        await transcript.finalize()
 
     asyncio.run(run())

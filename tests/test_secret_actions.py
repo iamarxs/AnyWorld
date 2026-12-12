@@ -6,20 +6,36 @@ import asyncio
 import pytest
 from pydantic import ValidationError
 
-from core.schemas import RoundResolution, SecretRoundResolution, SecretDicePlan
+from core.schemas import (
+    DicePlan,
+    RoundResolution,
+    SecretRoundResolution,
+    SecretDicePlan,
+    SecretStartResolution,
+)
 from core.config import settings
-from logic.llm.prompts import action_record, round_memory_prompt
+from logic.llm.prompts import (
+    action_record,
+    dice_prompt,
+    round_memory_prompt,
+    resolution_prompt,
+    start_state_prompt,
+)
 from logic.llm.response_schemas import participant_schema
 from logic.models import RoundActions
 from logic.models import PreparedResolution
 from logic.llm_manager import LLMContextManager, LLMResolutionError
 from logic.llm.request_kind import RequestKind
-from support import FakeClient
+from support import FakeClient, secret_check
 from support import memory
 from core.schemas import ContextSummary, SummaryAudit
 from core.schemas import ActionInput, ScenarioInput
 from core.schemas import AuditVerdict
 from test_engine import build_started_game, payload
+from test_engine import authenticate
+from logic.engine import GameEngine
+from logic.transcript import GameTranscript
+from support import FakeSender, FakeResolver
 
 
 def test_secret_input_boundaries_and_old_scenario_default():
@@ -31,6 +47,158 @@ def test_secret_input_boundaries_and_old_scenario_default():
         ActionInput(action=" \n ", secret_action="Steal.")
     with pytest.raises(ValidationError):
         ActionInput(action="Wait.", secret_action="x" * 4001)
+
+
+def test_disabled_mode_uses_regular_prompts_schemas_and_round_memory():
+    manager = LLMContextManager(FakeClient())
+    actions = RoundActions({"Alice": "Wait here."}, {})
+    round_prompt, round_schema = manager._build_round_request(RequestKind.ROUND, actions)
+    dice_request, dice_schema = manager._build_round_request(RequestKind.DICE, actions)
+    prompts = [
+        round_prompt["content"],
+        dice_request["content"],
+        resolution_prompt(actions)["content"],
+        dice_prompt(actions)["content"],
+        round_memory_prompt(actions)["content"],
+        start_state_prompt(["Alice"])["content"],
+    ]
+
+    assert not manager.secret_actions_enabled
+    assert issubclass(round_schema, RoundResolution)
+    assert not issubclass(round_schema, SecretRoundResolution)
+    assert issubclass(dice_schema, DicePlan)
+    assert not issubclass(dice_schema, SecretDicePlan)
+    assert manager._fixed_messages("round")[0]["content"] == settings.llm.system_prompt
+    for prompt in prompts:
+        for marker in (
+            "secret_attempt",
+            "secret_actions",
+            "secret_checks",
+            "secret_dice",
+            "secret_resolutions",
+            "secret attempt",
+            "private records",
+            "authoritative secret-action",
+        ):
+            assert marker not in prompt
+
+
+def test_private_start_message_is_delivered_only_to_selected_player(tmp_path, monkeypatch):
+    schema = participant_schema(SecretStartResolution, ("Host", "Player"))
+    valid = {
+        "global_narrative": "The group arrives.",
+        "player_resolutions": {},
+        "private_messages": {"Host": "You are the witch.", "Player": ""},
+    }
+    schema(**valid)
+    with pytest.raises(ValidationError):
+        schema(**{**valid, "private_messages": {"Intruder": "A secret."}})
+
+    async def run():
+        sender, resolver = FakeSender(), FakeResolver()
+        engine = GameEngine(sender, resolver)
+        engine.transcript = GameTranscript(tmp_path / "logs")
+        await authenticate(engine, "host", name="Host", password=settings.server.host_password)
+        await engine.process_payload(
+            "host",
+            payload(
+                "scenario_init",
+                scenario="A village mystery.",
+                guidance="Choose a witch privately.",
+                secret_actions_enabled=True,
+            ),
+        )
+        await engine.wait_for_inference()
+        await authenticate(
+            engine, "player", name="Player", password=settings.server.player_password
+        )
+
+        async def start(names):
+            return PreparedResolution(
+                SecretStartResolution(
+                    global_narrative="Host and Player arrive in a village.",
+                    player_resolutions={},
+                    private_messages={
+                        "Host": "You are the witch.",
+                        "Player": "",
+                    },
+                )
+            )
+
+        monkeypatch.setattr(resolver, "stage_start_state", start)
+        await engine.process_payload("host", payload("start_game"))
+        await engine.wait_for_inference()
+        private = [
+            (recipient, event)
+            for recipient, event in sender.events
+            if event.type == "secret_result"
+        ]
+        assert [recipient for recipient, _ in private] == ["host"]
+        assert private[0][1].payload["resolution"] == "You are the witch."
+        public = [
+            event.model_dump_json() for recipient, event in sender.events if recipient is None
+        ]
+        assert all("witch" not in event for event in public)
+        assert "private_messages" not in sender.events_of_type("state_update")[-1].payload
+        await engine.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_assignments_remain_authoritative_in_later_round_prompts():
+    opening_prompt = start_state_prompt(["Host", "Player"], private_messages=True)
+    assert "send messages only to selected players" in opening_prompt["content"]
+
+    manager = LLMContextManager(FakeClient())
+    opening = SecretStartResolution(
+        global_narrative="Host and Player arrive.",
+        player_resolutions={},
+        private_messages={"Host": "You are the witch.", "Player": ""},
+    )
+    manager.commit_resolution(PreparedResolution(opening))
+    actions = RoundActions({"Player": "Wait."}, {}, {"Player": "Check if I am the witch."})
+    prompt, _ = manager._build_round_request(RequestKind.ROUND, actions)
+    assert '"Host": "You are the witch."' in prompt["content"]
+    assert "Do not contradict them" in prompt["content"]
+
+
+def test_start_audit_rejects_telling_unselected_player_about_secret(monkeypatch):
+    monkeypatch.setattr(settings.llm, "context_window_size", 32_768)
+    monkeypatch.setattr(settings.llm, "max_retries", 0)
+
+    def respond(call):
+        schema = call["response_format"]
+        if schema is AuditVerdict:
+            audit = call["messages"][-1]["content"]
+            assert "Empty strings are required" in audit
+            assert "reveals that the secret assignment exists" in audit
+            return AuditVerdict(
+                preserved=False,
+                corrections=["An unselected player was told about the witch assignment."],
+            )
+        return schema(
+            global_narrative="Alice and Bob arrive in Salem.",
+            player_resolutions={},
+            private_messages={
+                "Alice": "You are the witch.",
+                "Bob": "You are not the witch.",
+            },
+        )
+
+    async def run():
+        manager = LLMContextManager(FakeClient(respond))
+        manager.set_genesis(
+            "A Salem mystery.",
+            "Select one player, in secret, to be a witch. "
+            "Only communicate this in secret messages.",
+        )
+        manager.configure_secret_actions(True)
+        with pytest.raises(LLMResolutionError, match="unselected player"):
+            await manager.generate_start_state(["Alice", "Bob"])
+        assert manager.history == []
+        await manager.close()
+
+    asyncio.run(run())
 
 
 def test_privacy_audit_rejection_preserves_history_on_later_regular_round(monkeypatch):
@@ -71,6 +239,7 @@ def test_secret_dice_disclosure_checked_before_memory_commit(monkeypatch, disclo
         manager = LLMContextManager(FakeClient(result))
         manager.set_genesis("A gate.")
         actions = RoundActions({"Alice": "Wait."}, {}, {"Alice": "Take the key."})
+        actions.secret_checks = {"Alice": secret_check(True)}
         actions.secret_dice = {"Alice": 73}
         if disclose:
             with pytest.raises(LLMResolutionError, match="private check"):
@@ -119,20 +288,22 @@ def test_no_secret_submission_requires_empty_private_output():
 
 def test_secret_dice_schema_and_manager_preserve_separate_checks():
     async def run():
-        plan = SecretDicePlan(rolls={"Alice": True}, hidden_rolls=[], secret_rolls={"Alice": True})
+        plan = SecretDicePlan(
+            rolls={"Alice": True}, hidden_rolls=[], secret_checks={"Alice": secret_check(True)}
+        )
         manager = LLMContextManager(FakeClient(plan))
         manager.set_genesis("A gate.")
         actions = RoundActions({"Alice": "Force the gate."}, {}, {"Alice": "Steal the key."})
         _, schema = manager._build_round_request(RequestKind.DICE, actions)
         assert issubclass(schema, SecretDicePlan)
-        assert schema.model_json_schema()["properties"]["secret_rolls"]["required"] == ["Alice"]
+        assert schema.model_json_schema()["properties"]["secret_checks"]["required"] == ["Alice"]
         with pytest.raises(ValidationError):
             schema(
                 rolls={"Alice": True},
                 hidden_rolls=[],
                 chance_events=[],
                 hidden_roll_sources={},
-                secret_rolls={"Bob": True},
+                secret_checks={"Bob": secret_check(True)},
             )
         result = await manager.plan_dice(actions)
         assert result.rolls == {"Alice": True}
@@ -228,6 +399,7 @@ def test_joint_resolution_uses_private_contract_and_stages_secret_memory(monkeyp
         manager = LLMContextManager(client)
         manager.set_genesis("A castle gate.")
         actions = RoundActions({"Alice": "Wait."}, {}, {"Alice": "Pocket the key."})
+        actions.secret_checks = {"Alice": secret_check()}
         prompt, schema = manager._build_round_request(
             RequestKind.ROUND, actions, dice_results={"Alice": 70}
         )
@@ -259,6 +431,7 @@ def test_private_reply_cannot_echo_host_guidance(monkeypatch):
         manager = LLMContextManager(client)
         manager.set_genesis("A gate.", "The password is hawthorn.")
         actions = RoundActions({"Alice": "Wait."}, {}, {"Alice": "Pocket the key."})
+        actions.secret_checks = {"Alice": secret_check()}
         with pytest.raises(LLMResolutionError, match="private secret"):
             await manager.stage_resolution(actions, {}, set())
         assert manager.history == []
@@ -335,7 +508,7 @@ def test_committed_secret_is_private_replayable_and_in_html(tmp_path, monkeypatc
             return SecretDicePlan(
                 rolls={name: False for name in actions},
                 hidden_rolls=[],
-                secret_rolls={"Host": True},
+                secret_checks={"Host": secret_check(True)},
             )
 
         monkeypatch.setattr(resolver, "plan_dice", plan)
@@ -445,13 +618,18 @@ def test_opposing_secrets_retry_once_without_reroll_or_publication(tmp_path, mon
             return SecretDicePlan(
                 rolls={name: False for name in actions},
                 hidden_rolls=[],
-                secret_rolls={name: True for name in names.values()},
+                secret_checks={name: secret_check(True) for name in names.values()},
             )
 
         async def stage(actions, dice_results, hidden_rolls, **kwargs):
             calls.append(dict(actions.secret_dice))
+            assert all(check.mode == "check" for check in actions.secret_checks.values())
             if len(calls) == 1:
+                # A failed resolver must not mutate the retry's frozen planning decisions.
+                for check in actions.secret_checks.values():
+                    check.obstacle = "MUTATED"
                 raise LLMResolutionError("Try again.")
+            assert all(check.obstacle != "MUTATED" for check in actions.secret_checks.values())
             return PreparedResolution(
                 SecretRoundResolution(
                     player_resolutions={name: "Waits at the gate." for name in actions},
@@ -513,7 +691,7 @@ def test_paused_secret_round_survives_disconnect_and_host_retry(tmp_path, monkey
             return SecretDicePlan(
                 rolls={name: False for name in actions},
                 hidden_rolls=[],
-                secret_rolls={"Player": True},
+                secret_checks={"Player": secret_check(True)},
             )
 
         def roll():

@@ -22,6 +22,8 @@ from core.schemas import (
     DicePlan,
     RoundResolution,
     SecretRoundResolution,
+    SecretAdjudication,
+    SecretStartResolution,
     SecretDicePlan,
     AuditVerdict,
     ScenarioTitle,
@@ -44,8 +46,13 @@ from logic.llm.errors import (
 from logic.llm.response_schemas import participant_schema
 from logic.llm.request_kind import RequestKind
 from logic.llm.tokenization import TokenBudget
-from logic.llm.validation import check_semantics, check_public_output, normalize_hidden_roll_sources
+from logic.llm.validation import (
+    check_semantics,
+    check_public_output,
+    normalize_hidden_roll_sources,
+)
 from logic.models import PreparedResolution, RoundActions
+from logic.secret_actions import secret_outcomes, discovery_entries
 
 # Keep the existing public imports available to callers.
 __all__ = [
@@ -82,6 +89,7 @@ class LLMContextManager:
         self.memory: dict[str, str] | None = None
         self.private_guidance = ""
         self.secret_actions_enabled = False
+        self.opening_private_messages: dict[str, str] = {}
         self.chance_rule_interpretation: ChanceRuleInterpretation | None = None
         self._chance_rule_prepared = False
         self._known_player_names: list[str] = []
@@ -142,6 +150,7 @@ class LLMContextManager:
             )
         self.genesis_state = {"role": "user", "content": content}
         self.history.clear()
+        self.opening_private_messages.clear()
         self._memory_revision += 1
         self._retained_measurement = None
         self.budget.clear_caches()
@@ -177,10 +186,15 @@ class LLMContextManager:
     async def generate_start_state(self, player_names: list[str]) -> RoundResolution:
         """Introduce the joined players in the scenario when play begins."""
         logger.info("Generating start state for %d players", len(player_names))
-        prompt = prompts.start_state_prompt(player_names)
+        base = SecretStartResolution if self.secret_actions_enabled else RoundResolution
+        prompt = prompts.start_state_prompt(player_names, self.secret_actions_enabled)
         return await self._request(
             prompt,
-            participant_schema(RoundResolution, (), provider=settings.llm.provider),
+            participant_schema(
+                base,
+                tuple(player_names) if self.secret_actions_enabled else (),
+                provider=settings.llm.provider,
+            ),
             remember=True,
             kind="initial",
             expected_names=(),
@@ -225,6 +239,12 @@ class LLMContextManager:
         self.memory = prepared.memory
         self.history = list(prepared.history)
         self._known_player_names = list(prepared.names)
+        if isinstance(prepared.result, SecretStartResolution):
+            self.opening_private_messages = {
+                name: message
+                for name, message in prepared.result.private_messages.items()
+                if message.strip()
+            }
         self._memory_revision += 1
         self._retained_measurement = None
 
@@ -332,6 +352,10 @@ class LLMContextManager:
             len(round_buffer),
             len(dice_results or {}),
         )
+        checks = getattr(round_buffer, "secret_checks", {})
+        if set(checks) != set(getattr(round_buffer, "secret_actions", {})):
+            raise LLMResolutionError("Secret planning decisions must exactly match submitters.")
+        contract = secret_outcomes(checks, getattr(round_buffer, "secret_dice", {}))
         prompt, schema = self._build_round_request(
             RequestKind.ROUND,
             round_buffer,
@@ -359,6 +383,7 @@ class LLMContextManager:
                 round_buffer, self.usage_round, dice_results, hidden_rolls, chance_events
             ),
             secret_rolls=getattr(round_buffer, "secret_dice", {}),
+            secret_contract=contract,
         )
 
     def _build_round_request(
@@ -374,17 +399,33 @@ class LLMContextManager:
         """Build the same prompt/schema for admission and actual round calls."""
         if kind == RequestKind.ROUND:
             return prompts.resolution_prompt(
-                actions, dice_results, hidden_rolls, chance_events, self.private_guidance
+                actions,
+                dice_results,
+                hidden_rolls,
+                chance_events,
+                self.private_guidance,
+                self.opening_private_messages,
+                adjudication=self.secret_actions_enabled
+                or bool(getattr(actions, "secret_actions", {})),
             ), participant_schema(
                 (
-                    SecretRoundResolution
-                    if isinstance(actions, RoundActions) and actions.secret_actions
+                    SecretAdjudication
+                    if self.secret_actions_enabled
+                    or (isinstance(actions, RoundActions) and actions.secret_actions)
                     else RoundResolution
                 ),
                 tuple(actions),
                 provider=settings.llm.provider,
                 secret_names=(
                     tuple(actions.secret_actions) if isinstance(actions, RoundActions) else ()
+                ),
+                discovered_names=tuple(
+                    name
+                    for name, outcome in secret_outcomes(
+                        getattr(actions, "secret_checks", {}),
+                        getattr(actions, "secret_dice", {}),
+                    ).items()
+                    if outcome["discovery"] in {"exposed", "clue"}
                 ),
             )
         if kind == RequestKind.DICE:
@@ -411,7 +452,9 @@ class LLMContextManager:
             )
         raise ValueError(f"Unsupported round request kind: {kind}")
 
-    def _fixed_messages(self, kind: str = "round") -> list[dict[str, str]]:
+    def _fixed_messages(
+        self, kind: str = "round", *, adjudication: bool = False
+    ) -> list[dict[str, str]]:
         """Return the stable system/genesis/memory prefix for a request kind.
 
         Dice planning uses its own conservative system policy.  Conditional
@@ -421,6 +464,8 @@ class LLMContextManager:
         system = self.system_prompt
         if kind == "dice":
             system = {"role": "system", "content": prompts.DICE_PLANNER_SYSTEM_PROMPT}
+        elif kind == "round" and (self.secret_actions_enabled or adjudication):
+            system = {"role": "system", "content": prompts.SECRET_ADJUDICATION_SYSTEM}
         genesis = self.genesis_state
         if kind == "chance_trigger" and genesis is not None:
             scenario = genesis["content"].split("\n\nAdditional DM Guidance:", 1)[0]
@@ -460,7 +505,14 @@ class LLMContextManager:
             )
             with self.budget.chance_participants(actions):
                 count = await self.budget.input_tokens(
-                    [*self._fixed_messages(kind), prompt], schema, kind
+                    [
+                        *self._fixed_messages(
+                            kind, adjudication=issubclass(schema, SecretAdjudication)
+                        ),
+                        prompt,
+                    ],
+                    schema,
+                    kind,
                 )
                 if not self.budget.fits(count, kind):
                     raise LLMResolutionError(
@@ -478,6 +530,7 @@ class LLMContextManager:
         kind: str = "round",
         private_rolls: dict[str, int] | None = None,
         secret_rolls: dict[str, int] | None = None,
+        secret_contract: dict[str, dict] | None = None,
         public_rolls: dict[str, int] | None = None,
         private_events: list[ChanceEventResult] | None = None,
         chance_decision: ChanceRuleDecision | None = None,
@@ -499,7 +552,11 @@ class LLMContextManager:
         await self.budget.discover_context_window()
         if include_history:
             await self._compact_if_needed(prompt, schema, kind)
-        messages = [*self._fixed_messages(kind), *(self.history if include_history else []), prompt]
+        messages = [
+            *self._fixed_messages(kind, adjudication=issubclass(schema, SecretAdjudication)),
+            *(self.history if include_history else []),
+            prompt,
+        ]
         for repair in range(settings.llm.max_retries + 1):
             result = None
             try:
@@ -542,6 +599,22 @@ class LLMContextManager:
                         result, SecretDicePlan if isinstance(result, SecretDicePlan) else DicePlan
                     )
                     check_semantics(result, expected_names)
+                    if isinstance(result, SecretDicePlan):
+                        verdict = await self._parse(
+                            [
+                                *messages,
+                                {"role": "assistant", "content": result.model_dump_json()},
+                                {"role": "user", "content": prompts.SECRET_PLAN_AUDIT},
+                            ],
+                            AuditVerdict,
+                            "dice_audit",
+                            repair_attempt=repair,
+                        )
+                        if not verdict.preserved or verdict.corrections:
+                            raise LLMResolutionError(
+                                "Secret plan contradicts established circumstances: "
+                                + "; ".join(verdict.corrections)
+                            )
                 if isinstance(result, ScenarioTitle):
                     public_title = RoundResolution(
                         global_narrative=result.title, player_resolutions={}
@@ -551,12 +624,26 @@ class LLMContextManager:
                 if isinstance(result, RoundResolution):
                     result = self._normalize_narrative(result, schema)
                     check_semantics(result, expected_names)
+                    discovery_public = None
+                    if isinstance(result, SecretAdjudication):
+                        entries = discovery_entries(
+                            result.discoveries, secret_contract or {}, expected_names or ()
+                        )
+                        discovery_public = result.model_copy(
+                            update={
+                                "player_resolutions": {
+                                    name: " ".join([text, *entries.get(name, [])])
+                                    for name, text in result.player_resolutions.items()
+                                },
+                            }
+                        )
+                        check_semantics(discovery_public, expected_names)
                     checks = dict(private_rolls or {})
                     checks.update(
                         {f"event-{i}": event.roll for i, event in enumerate(private_events or [])}
                     )
                     check_public_output(
-                        result,
+                        discovery_public or result,
                         {
                             **checks,
                             **{
@@ -568,6 +655,17 @@ class LLMContextManager:
                         public_rolls,
                         private_events,
                     )
+                    if isinstance(result, SecretStartResolution):
+                        check_public_output(
+                            RoundResolution(
+                                global_narrative="",
+                                player_resolutions=result.private_messages,
+                            ),
+                            checks,
+                            self.private_guidance,
+                            public_rolls,
+                            private_events,
+                        )
                     if isinstance(result, SecretRoundResolution):
                         # Author-only prose must still preserve the host's hidden guidance.
                         check_public_output(
@@ -589,16 +687,81 @@ class LLMContextManager:
                                     "role": "user",
                                     "content": (
                                         "Audit before publication. ALL player_resolutions and "
-                                        "global_narrative are public. secret_resolutions are "
-                                        "author-only. Reject concealed intent or possessions "
-                                        "in public fields, including 'no sign of stolen item'. "
+                                        "global_narrative are public. secret_resolutions and "
+                                        "private_messages are recipient-only. "
+                                        "Reject secret traits, roles, abilities, affiliations, "
+                                        "conditions, motives, history, possessions, knowledge, "
+                                        "or concealed intent in public fields, including false "
+                                        "denials such as 'no sign of stolen item'. "
                                         "Observable consequences and discovered facts are OK. "
-                                        "Check one consistent world: a privately taken item "
-                                        "cannot remain in its box publicly. Omit unobserved "
-                                        "facts instead of falsely denying them. Preserve "
+                                        "Check one consistent world using secret_resolutions "
+                                        "for concealed state changes: a privately taken item "
+                                        "cannot remain in its box in the hidden truth. Public "
+                                        "text may omit an unobserved transfer; never require it "
+                                        "to report one. Mention it publicly only if witnessed "
+                                        "or discovered. Omit unobserved facts rather than "
+                                        "falsely denying them. Preserve "
                                         "earlier knowledge boundaries. Set preserved=false "
                                         "with specific corrections for disclosures or "
                                         "contradictions; otherwise true with no corrections."
+                                        + (
+                                            " Also verify that private_messages fulfill every "
+                                            "secret trait or assignment required by host guidance "
+                                            "(including abilities, affiliations, conditions, "
+                                            "motives, "
+                                            "history, possessions, knowledge, and exact recipient "
+                                            "counts). For a selection from the player roster, "
+                                            "enforce the requested cardinality, but send a message "
+                                            "only to selected players. Empty strings are required "
+                                            "for all unselected players. Reject any message that "
+                                            "tells an unselected player they were not selected or "
+                                            "reveals that the secret assignment exists. The public "
+                                            "opening must not reveal it either. Private messages "
+                                            "must be natural player-facing prose, not diagnostics."
+                                            if isinstance(result, SecretStartResolution)
+                                            else (
+                                                " Discoveries are authorized public facts that "
+                                                "Python will attach to the observer's entry. "
+                                                "Check them against the grounded observers and "
+                                                "the authoritative secret outcomes; do not choose "
+                                                "success or discovery again. Reject an invented "
+                                                "observer, omitted required discovery, changed "
+                                                "outcome, or contradictory private result. "
+                                                "For exposed, identify the observed attempted "
+                                                "action, not just a hand moving nearby or a noise. "
+                                                "For clue, report only the planned visible or "
+                                                "audible evidence, without naming the actor. "
+                                                "A failure without possible observers remains "
+                                                "private. Automatic success has no invented "
+                                                "obstacle, cost or clue. Apply the outcome to the "
+                                                "intended action, not an unrelated consolation. "
+                                                "Competing attempts must respect the resolved "
+                                                "contest; never duplicate a unique item. "
+                                                "Every required regular action must receive a "
+                                                "concrete outcome, including legitimate "
+                                                "discoveries. An empty global_narrative means "
+                                                "there was no shared public development; it never "
+                                                "permits omitting any player's public outcome. "
+                                                "Private events alone do not require a "
+                                                "public clue. "
+                                                "Keep unobserved facts out of public fields, "
+                                                "including statements that an item is unchanged. "
+                                                "Check EACH public sentence: waiting does not "
+                                                "authorize inventory reports. If the private "
+                                                "result takes a key, public claims it remains "
+                                                "in its pouch or box are contradictions. "
+                                                + prompts.SECRET_OUTCOME_RULES
+                                                + "Reject violations in private or public "
+                                                "text, even if the schema is valid. "
+                                                "Authoritative secret outcomes: "
+                                                + json.dumps(
+                                                    secret_contract or {}, ensure_ascii=False
+                                                )
+                                                + '\nFor a pass return {"preserved":true,'
+                                                '"corrections":[]}. Never put "None" or other '
+                                                "placeholders in corrections."
+                                            )
+                                        )
                                     ),
                                 },
                             ],
@@ -611,6 +774,13 @@ class LLMContextManager:
                                 "Secret outcome privacy/consistency audit rejected output: "
                                 + "; ".join(audit.corrections)
                             )
+                    if isinstance(result, SecretAdjudication):
+                        result = SecretRoundResolution(
+                            global_narrative=result.global_narrative,
+                            player_resolutions=discovery_public.player_resolutions,
+                            secret_resolutions=result.secret_resolutions,
+                        )
+                        check_semantics(result, expected_names)
                     if opening_names is not None and any(
                         name.casefold() not in result.global_narrative.casefold()
                         for name in opening_names
@@ -662,7 +832,7 @@ class LLMContextManager:
                     *messages,
                     *(
                         [{"role": "assistant", "content": result.model_dump_json()}]
-                        if isinstance(result, DicePlan)
+                        if isinstance(result, (DicePlan, SecretAdjudication))
                         else []
                     ),
                     {

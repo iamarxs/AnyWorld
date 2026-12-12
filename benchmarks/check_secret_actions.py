@@ -70,6 +70,7 @@ async def run(output: Path) -> None:
             actions = RoundActions(regular, {}, secrets)
             manager.begin_round_usage(number)
             plan = await manager.plan_dice(actions)
+            actions.secret_checks = getattr(plan, "secret_checks", {})
             dice = {name: roll_d100() for name, needed in plan.rolls.items() if needed}
             actions.secret_dice = {
                 name: roll_d100()
@@ -86,6 +87,9 @@ async def run(output: Path) -> None:
                     "secrets": secrets,
                     "dice": dice,
                     "secret_dice": actions.secret_dice,
+                    "secret_checks": {
+                        name: check.model_dump() for name, check in actions.secret_checks.items()
+                    },
                     "result": prepared.result.model_dump(),
                     "durable_memory": manager.memory,
                 }

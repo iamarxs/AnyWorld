@@ -37,6 +37,11 @@ def check_semantics(result: BaseModel, names: tuple[str, ...] | None) -> None:
         ):
             raise LLMResolutionError("Summary contains empty or unknown player state.")
     if isinstance(result, RoundResolution):
+        if isinstance(result, SecretRoundResolution) and result.global_narrative != "":
+            if not result.global_narrative.strip():
+                raise LLMResolutionError(
+                    "A secret-round public narrative must be empty or contain prose."
+                )
         for text in (
             result.global_narrative,
             *result.player_resolutions.values(),
@@ -62,7 +67,7 @@ def check_semantics(result: BaseModel, names: tuple[str, ...] | None) -> None:
                     "Narrative must be plain prose without markup or technical status "
                     "messages; describe disconnects only through in-world consequences."
                 )
-        if not result.global_narrative.strip():
+        if not result.global_narrative.strip() and not isinstance(result, SecretRoundResolution):
             raise LLMResolutionError("Model returned empty required narrative content.")
         if names is not None and set(result.player_resolutions) != set(names):
             raise LLMResolutionError("Invalid resolution participants.")

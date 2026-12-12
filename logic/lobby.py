@@ -11,6 +11,7 @@ from core.config import settings
 from core.schemas import ClientPayload, ServerEvent, StructuredChanceRule, ScenarioInput
 from logic.dice import combine_private_guidance
 from logic.models import GameState, Player
+from logic.journal import PrivateJournal
 from logic.validation import clean_optional_text, clean_text
 
 if TYPE_CHECKING:
@@ -278,11 +279,26 @@ class LobbyMixin:
                     private_guidance=self.freeform_guidance,
                     chance_rule=self.chance_rule,
                     secret_actions_enabled=self.secret_actions_enabled,
+                    private_messages=getattr(resolution, "private_messages", {}),
                 )
                 async with self.lock:
                     if not self._job_current(epoch):
                         return
                     self.resolver.commit_resolution(prepared)
+                    private_events = []
+                    for player_id in self.join_order:
+                        player = self.players[player_id]
+                        message = getattr(resolution, "private_messages", {}).get(player.name)
+                        if message:
+                            journal = self.private_journals.setdefault(
+                                player_id, PrivateJournal(self.session_id)
+                            )
+                            private_events.append(
+                                (
+                                    player_id,
+                                    journal.append({"round_number": 0, "resolution": message}),
+                                )
+                            )
                     self.current_scenario_state = resolution.global_narrative
                     self.opening_scenario = resolution.global_narrative
                     # The opening establishes in-world presence. Earlier transport
@@ -296,11 +312,12 @@ class LobbyMixin:
             finally:
                 if not committed:
                     await self.transcript.discard_uncommitted()
-            payload = resolution.model_dump()
+            payload = resolution.model_dump(exclude={"private_messages"})
             payload.update(
                 scenario_title=self.scenario_title, original_scenario=self.original_scenario
             )
             self.pending_delivery.append(ServerEvent(type="state_update", payload=payload))
+            self.pending_delivery.extend(private_events)
             self.pending_delivery.append(
                 ServerEvent(type="system_msg", payload={"msg": "The game has started."})
             )

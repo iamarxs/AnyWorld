@@ -12,7 +12,10 @@ from core.schemas import (
     DicePlan,
     RoundResolution,
     SecretRoundResolution,
+    SecretStartResolution,
     SecretDicePlan,
+    SecretCheck,
+    SecretAdjudication,
 )
 
 
@@ -24,6 +27,7 @@ def participant_schema(
     provider: str = "compatible",
     private_sources: tuple[str, ...] | None = None,
     secret_names: tuple[str, ...] = (),
+    discovered_names: tuple[str, ...] = (),
 ) -> type[BaseModel]:
     """Constrain generated object keys to the actual party, including empty openings."""
     field = (
@@ -40,9 +44,9 @@ def participant_schema(
                 json_schema_extra={
                     "properties": {
                         name: {"type": kind, **({"minLength": 1} if kind == "string" else {})}
-                        for name in names
+                        for name in (() if issubclass(base, SecretStartResolution) else names)
                     },
-                    "required": list(names),
+                    "required": [] if issubclass(base, SecretStartResolution) else list(names),
                     "additionalProperties": False,
                 }
             ),
@@ -84,7 +88,12 @@ def participant_schema(
                 }
             ),
         )
-    elif issubclass(base, RoundResolution) and names:
+    elif (
+        issubclass(base, RoundResolution)
+        and names
+        and not issubclass(base, SecretAdjudication)
+        and not issubclass(base, SecretRoundResolution)
+    ):
         fields["global_narrative"] = (str, Field(min_length=1))
     elif base is ContextSummary:
         fields["world_state"] = (str, Field(min_length=1))
@@ -92,20 +101,23 @@ def participant_schema(
     if issubclass(base, SecretDicePlan):
         if not set(secret_names) <= set(names):
             raise ValueError("Secret check owners must be participants.")
-        fields["secret_rolls"] = (
-            dict[str, bool],
-            Field(
-                json_schema_extra={
-                    "properties": {name: {"type": "boolean"} for name in secret_names},
-                    "required": list(secret_names),
-                    "additionalProperties": False,
-                }
-            ),
+
+        def secret_check_keys(node):
+            value = node["additionalProperties"]
+            node.update(
+                properties={name: dict(value) for name in secret_names},
+                required=list(secret_names),
+                additionalProperties=False,
+            )
+
+        fields["secret_checks"] = (
+            dict[str, SecretCheck],
+            Field(json_schema_extra=secret_check_keys),
         )
 
         @model_validator(mode="after")
         def validate_secret_checks(result):
-            if set(result.secret_rolls) != set(secret_names):
+            if set(result.secret_checks) != set(secret_names):
                 raise ValueError("Secret checks must exactly match secret submitters.")
             return result
 
@@ -135,6 +147,61 @@ def participant_schema(
             return result
 
         validators["validate_secret_recipients"] = validate_secret_recipients
+    if issubclass(base, SecretAdjudication):
+        if not set(discovered_names) <= set(secret_names):
+            raise ValueError("Discovered actors must be secret submitters.")
+        fields["discoveries"] = (
+            dict[str, str],
+            Field(
+                json_schema_extra={
+                    "properties": {
+                        name: {
+                            "type": "string",
+                            **({"minLength": 1} if name in discovered_names else {"enum": [""]}),
+                        }
+                        for name in secret_names
+                    },
+                    "required": list(secret_names),
+                    "additionalProperties": False,
+                }
+            ),
+        )
+
+        @model_validator(mode="after")
+        def validate_discoveries(result):
+            if set(result.discoveries) != set(secret_names):
+                raise ValueError("Discoveries must exactly match secret submitters.")
+            if any(
+                not text.strip() if name in discovered_names else text != ""
+                for name, text in result.discoveries.items()
+            ):
+                raise ValueError("Only authorized discoveries may be nonempty.")
+            return result
+
+        validators["validate_discoveries"] = validate_discoveries
+    if issubclass(base, SecretStartResolution):
+        fields["private_messages"] = (
+            dict[str, str],
+            Field(
+                json_schema_extra={
+                    "properties": {name: {"type": "string"} for name in names},
+                    "required": list(names),
+                    "additionalProperties": False,
+                }
+            ),
+        )
+
+        @model_validator(mode="after")
+        def validate_private_message_recipients(result):
+            if set(result.private_messages) != set(names) or any(
+                text and not text.strip() for text in result.private_messages.values()
+            ):
+                raise ValueError(
+                    "Private opening messages must match players and contain valid text."
+                )
+            return result
+
+        validators["validate_private_message_recipients"] = validate_private_message_recipients
     schema = create_model(base.__name__, __base__=base, __validators__=validators, **fields)
     if provider == "openai":
         original_model_json_schema = schema.model_json_schema

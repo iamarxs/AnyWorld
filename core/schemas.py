@@ -130,10 +130,62 @@ class DicePlan(StrictModel):
     chance_events: list[ChanceEvent] = Field(default_factory=list, max_length=100)
 
 
-class SecretDicePlan(DicePlan):
-    """Separate uncertainty decisions for submitted secret attempts."""
+class SecretCheck(StrictModel):
+    """Grounded circumstances, decided before any secret dice are sampled."""
 
-    secret_rolls: dict[str, bool]
+    mode: Literal["automatic_success", "check", "unavailable"]
+    obstacle: str = Field(max_length=512)
+    failure_cost: str = Field(max_length=512)
+    observers: list[str] = Field(max_length=100)
+    identifies_actor: bool
+    contest: str = Field(max_length=128)
+
+    @model_validator(mode="after")
+    def coherent_decision(self):
+        if self.mode == "automatic_success" and (
+            self.obstacle
+            or self.failure_cost
+            or self.observers
+            or self.contest
+            or self.identifies_actor
+        ):
+            raise ValueError("Automatic success must have no obstacle, cost, observers or contest.")
+        if self.mode == "check" and (not self.obstacle.strip() or not self.failure_cost.strip()):
+            raise ValueError("A check needs an established obstacle and meaningful failure cost.")
+        if self.mode == "unavailable" and (
+            not self.obstacle.strip()
+            or self.failure_cost
+            or self.observers
+            or self.contest
+            or self.identifies_actor
+        ):
+            raise ValueError("An unavailable action needs only its established factual obstacle.")
+        if any(not name.strip() for name in self.observers) or len(set(self.observers)) != len(
+            self.observers
+        ):
+            raise ValueError("Observers must be nonempty and unique.")
+        if self.identifies_actor and not self.observers:
+            raise ValueError("Identification requires an established observer.")
+        return self
+
+
+class SecretDicePlan(DicePlan):
+    """Separate grounded decisions for submitted secret attempts."""
+
+    secret_checks: dict[str, SecretCheck]
+
+    @model_validator(mode="after")
+    def valid_contests(self):
+        if any(name in check.observers for name, check in self.secret_checks.items()):
+            raise ValueError("An actor observing their own attempt is not discovery.")
+        contests = [check.contest for check in self.secret_checks.values() if check.contest]
+        if any(contests.count(contest) < 2 for contest in contests):
+            raise ValueError("A secret contest needs at least two competing attempts.")
+        return self
+
+    @property
+    def secret_rolls(self) -> dict[str, bool]:
+        return {name: check.mode == "check" for name, check in self.secret_checks.items()}
 
 
 class ContextSummary(StrictModel):
@@ -156,6 +208,19 @@ class SecretRoundResolution(RoundResolution):
     """Joint resolution whose private outcomes must never enter public payloads."""
 
     secret_resolutions: dict[str, str]
+
+
+class SecretAdjudication(SecretRoundResolution):
+    """Public outcomes and private outcomes, audited together before publication."""
+
+    global_narrative: str
+    discoveries: dict[str, str]
+
+
+class SecretStartResolution(RoundResolution):
+    """Opening narrative plus optional player-only messages."""
+
+    private_messages: dict[str, str]
 
 
 class ScenarioTitle(StrictModel):

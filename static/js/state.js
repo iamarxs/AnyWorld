@@ -44,6 +44,7 @@ const elements = {
     chatInput: document.getElementById("chat-input"),
     actionForm: document.getElementById("input-pane"),
     actionInput: document.getElementById("action-input"),
+    actionSubmitButton: document.getElementById("input-pane").querySelector('button[type="submit"]'),
     secretActionInput: document.getElementById("secret-action-input"),
     secretActionControls: document.getElementById("secret-action-controls"),
     secretActionsEnabled: document.getElementById("secret-actions-enabled"),

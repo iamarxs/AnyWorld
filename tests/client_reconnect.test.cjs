@@ -147,6 +147,17 @@ test("secret drafts submit together and private replay has its own deduplication
     assert.equal(vm.runInContext("clientSession.cursor", tab.runtime), 0);
 });
 
+test("action controls stay disabled when another player owns the turn", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    socket.receive("auth_ok", { name: "Arxs", reconnect_token: "private-token", state: "ACTIVE_TURN",
+        session_id: "secret-game", secret_actions_enabled: true, round_number: 1,
+        active_player_id: "another-player", players: [], player_order: [] });
+    assert.equal(tab.node("action-input").disabled, true);
+    assert.equal(tab.node("secret-action-input").disabled, true);
+    assert.equal(tab.node("button").disabled, true);
+});
+
 test("private History uses owner paging while export remains public", async () => {
     const tab = await joined();
     const socket = tab.sockets[0];

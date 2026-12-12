@@ -194,6 +194,7 @@ body {
 #secret-action-controls { flex: 1; min-width: 0; }
 #secret-action-controls input { width: 100%; box-sizing: border-box; }
 .secret-entry { border-left: 3px solid #bfa2ee; white-space: pre-wrap; }
+.beta-warning { color: #ffa657; }
 #grid-container:has(#secret-action-controls:not([hidden])) {
     grid-template-rows: 3% minmax(0, 1fr) auto;
 }

@@ -7,6 +7,9 @@ from core.schemas import (
     ContextSummary,
     DicePlan,
     SecretDicePlan,
+    SecretCheck,
+    SecretRoundResolution,
+    SecretAdjudication,
     RoundResolution,
     ScenarioTitle,
     ServerEvent,
@@ -14,6 +17,17 @@ from core.schemas import (
 )
 from logic.models import PreparedResolution
 from logic.presentation import name_resolution
+
+
+def secret_check(required=False, observers=(), contest=""):
+    return SecretCheck(
+        mode="check" if required else "automatic_success",
+        obstacle="A guarded obstacle." if required else "",
+        failure_cost="The attempt consumes the round." if required else "",
+        observers=list(observers),
+        identifies_actor=bool(observers),
+        contest=contest,
+    )
 
 
 class FakeSender:
@@ -94,7 +108,7 @@ class FakeResolver:
             return SecretDicePlan(
                 rolls={name: False for name in actions},
                 hidden_rolls=[],
-                secret_rolls={name: False for name in actions.secret_actions},
+                secret_checks={name: secret_check() for name in actions.secret_actions},
             )
         return DicePlan(rolls={name: False for name in actions}, hidden_rolls=[])
 
@@ -196,6 +210,26 @@ class FakeClient:
                         ].get("required", ["Alice"])
                     },
                 )
+        schema = kwargs["response_format"]
+        if (
+            issubclass(schema, SecretAdjudication)
+            and isinstance(result, RoundResolution)
+            and not isinstance(result, SecretAdjudication)
+        ):
+            result = SecretAdjudication(
+                **result.model_dump(),
+                **({} if isinstance(result, SecretRoundResolution) else {"secret_resolutions": {}}),
+                discoveries={name: "" for name in getattr(result, "secret_resolutions", {})},
+            )
+        elif (
+            issubclass(schema, RoundResolution)
+            and not issubclass(schema, SecretRoundResolution)
+            and isinstance(result, SecretRoundResolution)
+        ):
+            result = RoundResolution(
+                global_narrative=result.global_narrative,
+                player_resolutions=result.player_resolutions,
+            )
         return SimpleNamespace(
             choices=[
                 SimpleNamespace(

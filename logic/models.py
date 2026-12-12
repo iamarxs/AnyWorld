@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from core.schemas import (
     ChanceEventResult,
     DicePlan,
+    SecretCheck,
     RoundResolution,
     ServerEvent,
     StructuredChanceRule,
@@ -35,6 +36,7 @@ class RoundActions(dict[str, str]):
         self.presence = dict(presence)
         self.secret_actions = dict(secret_actions or {})
         self.secret_dice: dict[str, int] = {}
+        self.secret_checks: dict[str, SecretCheck] = {}
         if not self.secret_actions.keys() <= self.keys():
             raise ValueError("Secret actions require a participating player.")
 
@@ -49,6 +51,7 @@ class PendingRound:
     chance_events: list[ChanceEventResult] = field(default_factory=list)
     secret_actions: dict[str, str] = field(default_factory=dict)
     secret_dice: dict[str, int] = field(default_factory=dict)
+    secret_checks: dict[str, SecretCheck] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

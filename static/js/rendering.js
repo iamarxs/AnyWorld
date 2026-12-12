@@ -7,8 +7,9 @@ function renderSecretResult(message) {
     clientSession.renderedSecrets.add(payload.event_id);
     if (payload.event_id === clientSession.privateCursor + 1) clientSession.privateCursor = payload.event_id;
     const roll = Number.isInteger(payload.dice_result) ? ` (roll ${payload.dice_result}/100)` : "";
-    appendText(elements.log, `Private round ${payload.round_number}${roll}: ${payload.action}\n${payload.resolution}`,
-        "secret-entry");
+    const label = payload.round_number === 0 ? "Private message" : `Private round ${payload.round_number}`;
+    const action = payload.action ? `: ${payload.action}` : "";
+    appendText(elements.log, `${label}${roll}${action}\n${payload.resolution}`, "secret-entry");
 }
 
 function followingLatest(container) {
@@ -185,6 +186,7 @@ function appendScenario(scenario, original = false) {
 }
 
 function appendState(text, roundNumber = null) {
+    if (!text) return;
     const entry = document.createElement("article");
     entry.className = "state-entry";
     entry.classList.add(roundNumber === null ? "opening-entry" : "current-round");
@@ -238,6 +240,8 @@ function showHostStep(state) {
 function applyTurn(activePlayerId, activePlayerName) {
     const ownTurn = activePlayerId === clientSession.clientId;
     elements.actionInput.disabled = !ownTurn;
+    elements.secretActionInput.disabled = !ownTurn;
+    elements.actionSubmitButton.disabled = !ownTurn;
     elements.actionInput.placeholder = ownTurn
         ? "Enter your action..."
         : `Waiting for ${activePlayerName || "the next turn"}...`;
@@ -250,6 +254,8 @@ function applySnapshot(payload) {
     clientSession.isHost = payload.is_host;
     elements.retryRoundButton.hidden = !clientSession.isHost || !payload.round_paused;
     elements.actionInput.disabled = true;
+    elements.secretActionInput.disabled = true;
+    elements.actionSubmitButton.disabled = true;
     setThinking(payload.state === "AWAITING_LLM" && !payload.round_paused);
     setPlayerOrder(payload.player_order);
     renderPlayers(payload.players);

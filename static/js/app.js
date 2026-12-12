@@ -127,6 +127,8 @@ function handleMessage(message, replayed = false) {
             payload.active_player_id === clientSession.clientId) {
             send("action", pending);
             elements.actionInput.disabled = true;
+            elements.secretActionInput.disabled = true;
+            elements.actionSubmitButton.disabled = true;
         }
     } else if (type === "action_accepted") {
         acceptAction(payload);
@@ -213,6 +215,8 @@ function handleMessage(message, replayed = false) {
     } else if (type === "game_ended") {
         setThinking(false);
         elements.actionInput.disabled = true;
+        elements.secretActionInput.disabled = true;
+        elements.actionSubmitButton.disabled = true;
         elements.endGameButton.hidden = true;
         elements.retryRoundButton.hidden = true;
         elements.newGameButton.hidden = !clientSession.isHost;
@@ -253,6 +257,8 @@ function handleMessage(message, replayed = false) {
             setThinking(false);
             elements.retryRoundButton.hidden = !clientSession.isHost;
             elements.actionInput.disabled = true;
+            elements.secretActionInput.disabled = true;
+            elements.actionSubmitButton.disabled = true;
         }
     }
 }
@@ -361,7 +367,11 @@ elements.actionForm.addEventListener("submit", (event) => {
             ? previous : { action, secret_action, action_id: createClientId(), session_id: clientSession.sessionId,
                 round_number: clientSession.roundNumber };
         saveDraft();
-        if (send("action", clientSession.pendingAction)) elements.actionInput.disabled = true;
+        if (send("action", clientSession.pendingAction)) {
+            elements.actionInput.disabled = true;
+            elements.secretActionInput.disabled = true;
+            elements.actionSubmitButton.disabled = true;
+        }
     }
 });
 

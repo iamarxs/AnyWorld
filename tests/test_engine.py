@@ -396,7 +396,7 @@ def test_title_then_opening_are_the_only_lobby_inference_calls(tmp_path):
         assert len(client.calls) == 2
         prompt = client.calls[1]["messages"][-1]["content"]
         assert "Host, Player" in prompt
-        assert "occupation, class, role" in prompt
+        assert "occupation, class or role" in prompt
         assert any("A gate blocks the road." in m["content"] for m in client.calls[1]["messages"])
         assert engine.state is GameState.ACTIVE_TURN
         updates = sender.events_of_type("state_update")

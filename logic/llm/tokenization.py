@@ -81,7 +81,7 @@ class TokenBudget:
         cap_kind = (
             "summary"
             if kind in {"summary_audit", "event_audit", "dice_audit"}
-            else "dice" if kind in {"chance_rule", "chance_trigger"} else kind
+            else ("dice" if kind in {"chance_rule", "chance_trigger"} else kind)
         )
         return getattr(settings.llm, f"{cap_kind}_output_tokens")
 

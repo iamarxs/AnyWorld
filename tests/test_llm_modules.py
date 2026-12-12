@@ -91,9 +91,16 @@ def test_story_prompt_prioritizes_plot_progress_and_rare_rolls():
     dice = prompts.dice_prompt({"Alice": "Inspect the signal."})["content"]
 
     assert "every round as a story beat" in resolution
-    assert "atmosphere cannot be its only content" in resolution
+    assert "Every required public action needs a concrete outcome" in resolution
+    assert "must not force public clues" in resolution
     assert "conservative roll policy from the planner system instructions" in dice
     assert "Rolls are rare exceptions" not in dice
+
+
+def test_opening_prompt_requests_varied_professions():
+    opening = prompts.start_state_prompt(["Alice", "Bob"])["content"]
+    assert "Choose distinct, highly deliberate professions" in opening
+    assert "granular civic" in opening
 
 
 def test_connection_annotations_explain_server_lifecycle():
