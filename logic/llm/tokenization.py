@@ -223,28 +223,35 @@ class TokenBudget:
             if task is None:
                 task = asyncio.create_task(self._measure(messages, kind))
                 self._inflight[key] = task
-            try:
-                count, method = await asyncio.shield(task)
-            finally:
-                if task.done():
-                    self._inflight.pop(key, None)
-            # Retry unavailable tokenization rather than pinning a backend failure.
-            if method != "conservative UTF-8 estimate" and key not in self._request_counts:
-                self._request_counts[key] = (count, method)
-                self._cache_bytes += sum(
-                    len(content.encode("utf-8")) for _, content in message_identity
-                )
-                while len(self._request_counts) > 128 or self._cache_bytes > 4 * 1024 * 1024:
-                    evicted, _ = self._request_counts.popitem(last=False)
-                    self._cache_bytes -= sum(
-                        len(content.encode("utf-8")) for _, content in evicted[-1]
-                    )
+                task.add_done_callback(lambda completed: self._measurement_done(key, completed))
+            count, method = await asyncio.shield(task)
         self.token_count_method = method
         if schema is not None:
             count += self.count_tokens(schema_text(schema)) + 64
             if method == "backend template/tokenizer":
                 self.token_count_method += " + schema allowance"
         return count
+
+    def _measurement_done(self, key: tuple, task: asyncio.Task) -> None:
+        """Release completed work even when every waiting caller was cancelled."""
+        owns = self._inflight.get(key) is task
+        if owns:
+            self._inflight.pop(key, None)
+        if task.cancelled():
+            return
+        # A shielded task may outlive all its waiters. Retrieve exceptions
+        # without suppressing their propagation to any surviving waiter.
+        if task.exception() is not None or not owns:
+            return
+        count, method = task.result()
+        # Publish successful measurements before another caller can start the
+        # same work. Retry unavailable tokenization rather than caching failures.
+        if method != "conservative UTF-8 estimate" and key not in self._request_counts:
+            self._request_counts[key] = (count, method)
+            self._cache_bytes += sum(len(content.encode("utf-8")) for _, content in key[-1])
+            while len(self._request_counts) > 128 or self._cache_bytes > 4 * 1024 * 1024:
+                evicted, _ = self._request_counts.popitem(last=False)
+                self._cache_bytes -= sum(len(content.encode("utf-8")) for _, content in evicted[-1])
 
     async def _measure(self, messages, kind):
         try:

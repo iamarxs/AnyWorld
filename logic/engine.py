@@ -22,6 +22,7 @@ from logic.models import (
     RoundActions,
 )
 from logic.transcript import GameTranscript
+from logic.secret_actions import secret_outcomes
 from logic.journal import PublicJournal, PrivateJournal
 from logic.validation import clean_text, clean_optional_text
 
@@ -647,6 +648,10 @@ class GameEngine(LobbyMixin):
         llm_actions.secret_checks = {
             name: check.model_copy(deep=True) for name, check in pending.secret_checks.items()
         }
+        secret_check_outcomes = {
+            name: outcome["outcome"]
+            for name, outcome in secret_outcomes(pending.secret_checks, pending.secret_dice).items()
+        }
         if self.private_guidance:
             LOGGER.info(
                 "Private guidance checks round=%d generation=%d reused=%s rolls=%s",
@@ -795,6 +800,7 @@ class GameEngine(LobbyMixin):
                     secret_actions=llm_actions.secret_actions,
                     secret_resolutions=secrets,
                     secret_dice_results=pending.secret_dice,
+                    secret_check_outcomes=secret_check_outcomes,
                 )
             except (OSError, RuntimeError):
                 LOGGER.warning("Could not append round %s to transcript", number)

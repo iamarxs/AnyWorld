@@ -249,7 +249,10 @@ def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monk
             if issubclass(schema, SecretAdjudication):
                 from logic.llm.prompts import SECRET_ADJUDICATION_SYSTEM, SECRET_OUTCOME_RULES
 
-                assert call["messages"][0]["content"] == SECRET_ADJUDICATION_SYSTEM
+                system = call["messages"][0]["content"]
+                assert system.startswith(SECRET_ADJUDICATION_SYSTEM)
+                assert "PRIVATE_SYSTEM" in system
+                assert "Mandatory adjudication and privacy rules take precedence" in system
                 assert SECRET_OUTCOME_RULES in call["messages"][-1]["content"]
                 return schema.model_validate(proposal.model_dump())
             raise AssertionError(f"Unexpected generation schema: {schema}")

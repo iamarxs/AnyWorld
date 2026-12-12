@@ -192,11 +192,23 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
         application.state.global_failures = WindowBudget(
             settings.server.failed_logins_global, 60, 1
         )
+        # Only a holder of the private reconnect proof can consume this identity's
+        # password-failure allowance. Public UUIDs cannot lock out other players.
+        application.state.reconnect_failures = WindowBudget(
+            settings.server.failed_logins_per_source, 60
+        )
         application.state.player_messages = WindowBudget(
             settings.server.player_messages_per_window,
             settings.server.player_message_window_seconds,
         )
-        application.state.history_messages = WindowBudget(30, 10)
+        history_budget = WindowBudget(30, 10)
+        application.state.history_messages = history_budget
+        # Aggregate ingress cap before JSON/depth/Unicode work. Leave headroom
+        # for scoped rate-limit replies while preserving independent quotas.
+        application.state.raw_messages = WindowBudget(
+            2 * (settings.server.player_messages_per_window + history_budget.capacity),
+            min(settings.server.player_message_window_seconds, history_budget.seconds),
+        )
         application.state.manager = manager
         application.state.engine = engine
         metrics_url = os.environ.get("ANYWORLD_TUNNEL_METRICS", "").rstrip("/")
@@ -269,10 +281,13 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
         source = source_address(websocket)
         source_failures = websocket.app.state.source_failures
         global_failures = websocket.app.state.global_failures
+        reconnect_failures = websocket.app.state.reconnect_failures
         if not origin_allowed(websocket):
             await websocket.close(code=1008, reason="Origin is not allowed")
             return
-        if source_failures.blocked(source) or global_failures.blocked("global"):
+        if client_id not in engine.players and (
+            source_failures.blocked(source) or global_failures.blocked("global")
+        ):
             await websocket.close(code=1013, reason="Authentication temporarily limited")
             return
         if not await manager.connect(client_id, websocket):
@@ -283,13 +298,22 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
         try:
             while True:
                 raw_payload = None
+                parsed = False
+                reconnect_proven = False
                 try:
                     if not authenticated:
                         attempts += 1
                         async with asyncio.timeout_at(deadline):
                             raw_payload = await receive_payload(websocket)
                     else:
-                        raw_payload = await receive_payload(websocket)
+
+                        def before_parse():
+                            if not manager.owns(client_id, websocket):
+                                raise WebSocketDisconnect(4001)
+                            return websocket.app.state.raw_messages.accept(client_id)
+
+                        raw_payload = await receive_payload(websocket, before_parse=before_parse)
+                        parsed = True
                         if not manager.owns(client_id, websocket):
                             break
                         # History has its own bounded budget so catch-up/export cannot
@@ -333,7 +357,16 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
                     if not authenticated:
                         if payload.event_type != "auth":
                             raise ValueError("Authenticate before sending game messages.")
-                        if source_failures.blocked(source) or global_failures.blocked("global"):
+                        reconnect_proven = engine.reconnect_proof_matches(
+                            client_id, payload.data.get("reconnect_token")
+                        )
+                        blocked = (
+                            reconnect_failures.blocked(client_id)
+                            if reconnect_proven
+                            else source_failures.blocked(source)
+                            or global_failures.blocked("global")
+                        )
+                        if blocked:
                             await manager.close_socket(websocket, code=1013)
                             break
                         previous = []
@@ -366,11 +399,19 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
                         )
                 except (ValidationError, ValueError) as exc:
                     if not authenticated:
-                        source_failures.record(source)
-                        global_failures.record("global")
+                        if reconnect_proven:
+                            reconnect_failures.record(client_id)
+                        else:
+                            source_failures.record(source)
+                            global_failures.record("global")
                     message = (
                         "Invalid message schema." if isinstance(exc, ValidationError) else str(exc)
                     )
+                    if authenticated and not parsed:
+                        # Malformed JSON, depth and Unicode errors cannot evade
+                        # the normal message budget just because parsing failed.
+                        if not websocket.app.state.player_messages.accept(client_id):
+                            message = "Message rate exceeded; please wait."
                     error = {"msg": message}
                     if (
                         authenticated

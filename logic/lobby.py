@@ -132,6 +132,8 @@ class LobbyMixin:
         async with self.lock:
             existing = self.players.get(client_id)
             if existing is not None:
+                if not self.reconnect_proof_matches(client_id, data.get("reconnect_token")):
+                    raise ValueError("Invalid reconnect token for this session.")
                 expected = (
                     settings.server.host_password
                     if existing.is_host
@@ -139,11 +141,6 @@ class LobbyMixin:
                 )
                 if not self._password_matches(digest, expected, client_id):
                     raise ValueError("Invalid password for this session.")
-                reconnect_token = data.get("reconnect_token")
-                if not isinstance(reconnect_token, str) or not hmac.compare_digest(
-                    reconnect_token.encode("utf-8"), existing.reconnect_token.encode("ascii")
-                ):
-                    raise ValueError("Invalid reconnect token for this session.")
             elif self.state is GameState.AWAITING_HOST:
                 if not self._password_matches(digest, settings.server.host_password, client_id):
                     raise ValueError("The host must join first with the host password.")
@@ -207,6 +204,15 @@ class LobbyMixin:
             return False
         expected = hashlib.sha256(f"{password}{client_id}".encode()).hexdigest()
         return hmac.compare_digest(digest, expected)
+
+    def reconnect_proof_matches(self: "GameEngine", client_id: str, token: object) -> bool:
+        """A known identity alone is not proof; authenticate the private token first."""
+        player = self.players.get(client_id)
+        return (
+            player is not None
+            and isinstance(token, str)
+            and hmac.compare_digest(token.encode("utf-8"), player.reconnect_token.encode("ascii"))
+        )
 
     async def _chat(self: "GameEngine", client_id: str, data: dict[str, object]) -> None:
         """Broadcast a player's chat message to all connections."""

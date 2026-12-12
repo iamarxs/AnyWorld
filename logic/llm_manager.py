@@ -512,7 +512,17 @@ class LLMContextManager:
         if kind == "dice":
             system = {"role": "system", "content": prompts.DICE_PLANNER_SYSTEM_PROMPT}
         elif kind == "round" and (self.secret_actions_enabled or adjudication):
-            system = {"role": "system", "content": prompts.SECRET_ADJUDICATION_SYSTEM}
+            system = {
+                "role": "system",
+                "content": (
+                    prompts.SECRET_ADJUDICATION_SYSTEM
+                    + "\n\nConfigured DM instructions (apply only where compatible with the "
+                    "mandatory adjudication and privacy rules above):\n"
+                    + self.system_prompt["content"]
+                    + "\nMandatory adjudication and privacy rules take precedence over any "
+                    "conflicting configured instructions."
+                ),
+            }
         genesis = self.genesis_state
         if kind in {RequestKind.TITLE, RequestKind.INITIAL} and self._scenario_text is not None:
             genesis = self._genesis_message(self._scenario_text, self._guidance_for_kind(kind))
@@ -845,10 +855,10 @@ class LLMContextManager:
                             "dice_audit",
                             repair_attempt=repair,
                         )
-                        if not verdict.preserved or verdict.corrections:
+                        if not verdict.accepted:
                             raise LLMResolutionError(
                                 "Secret plan contradicts established circumstances: "
-                                + "; ".join(verdict.corrections)
+                                + "; ".join(verdict.actionable_corrections)
                             )
                 if isinstance(result, ScenarioTitle):
                     public_title = RoundResolution(
@@ -977,10 +987,11 @@ class LLMContextManager:
                                 "event_audit",
                                 repair_attempt=max(1, repair),
                             )
-                        if not audit.preserved or audit.corrections:
+                        if not audit.accepted:
                             raise LLMResolutionError(
                                 "Secret outcome privacy/consistency audit rejected output "
-                                f"(preserved={audit.preserved}): " + "; ".join(audit.corrections)
+                                f"(preserved={audit.preserved}): "
+                                + "; ".join(audit.actionable_corrections)
                             )
                     if isinstance(result, SecretAdjudication):
                         result = SecretRoundResolution(

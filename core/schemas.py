@@ -270,6 +270,11 @@ class AuditVerdict(StrictModel):
             self.corrections = []
         return self
 
+    @property
+    def accepted(self) -> bool:
+        """A positive verdict is valid only when no substantive correction remains."""
+        return self.preserved and not self.actionable_corrections
+
 
 class AuthInput(StrictModel):
     name: str = Field(min_length=1, max_length=40)

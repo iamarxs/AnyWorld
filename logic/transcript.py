@@ -194,6 +194,7 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
         secret_actions: dict[str, str] | None = None,
         secret_resolutions: dict[str, str] | None = None,
         secret_dice_results: dict[str, int] | None = None,
+        secret_check_outcomes: dict[str, str] | None = None,
     ) -> None:
         """Append a resolved round's actions, dice and results."""
         if player_colors is None:
@@ -232,7 +233,13 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
         secret_section = ""
         if self._secret_actions_enabled:
             secret_section += self._render_dice_section(
-                secret_dice_results, title="Secret-action checks", player_colors=player_colors
+                secret_dice_results,
+                title="Secret-action checks",
+                player_colors=player_colors,
+                descriptions={
+                    name: outcome.replace("_", " ")
+                    for name, outcome in (secret_check_outcomes or {}).items()
+                },
             )
             for title, entries in (
                 ("Secret actions", secret_actions),
@@ -270,6 +277,7 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
         dice_results: dict[str, int] | None,
         title: str = "Dice rolls",
         player_colors: dict[str, int] | None = None,
+        descriptions: dict[str, str] | None = None,
     ) -> str:
         """Render labeled public or private checks, omitting empty sections."""
         if not dice_results:
@@ -279,8 +287,10 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
 
         roll_items = []
         for name, value in sorted(dice_results.items()):
-            description = describe_roll(value)
-            label = f"{name}: {value}/100 ({description})"
+            description = describe_roll(value) if descriptions is None else descriptions.get(name)
+            label = f"{name}: {value}/100"
+            if description:
+                label += f" ({description})"
             color = GameTranscript._color_attribute(name, player_colors or {})
             roll_items.append(f"<dt{color}>{escape(label)}</dt><dd></dd>")
         return (

@@ -680,9 +680,12 @@ def test_successful_event_omission_is_repaired_or_paused_before_remembering(repa
         def response(kwargs):
             if kwargs["response_format"] is AuditVerdict:
                 audits.append(kwargs)
+                preserved = repair_succeeds and len(audits) == 2
                 return AuditVerdict(
-                    preserved=repair_succeeds and len(audits) == 2,
-                    corrections=["Host's clothes must visibly become a clown costume."],
+                    preserved=preserved,
+                    corrections=(
+                        [] if preserved else ["Host's clothes must visibly become a clown costume."]
+                    ),
                 )
             text = (
                 "Host's clothes become a clown costume."

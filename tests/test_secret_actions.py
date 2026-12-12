@@ -558,6 +558,7 @@ def test_committed_secret_is_private_replayable_and_in_html(tmp_path, monkeypatc
         html = engine.transcript.path.read_text(encoding="utf-8")
         assert "Secret actions" in html and "Author-only outcomes" in html
         assert "Secret-action checks" in html
+        assert "Host: 73/100 (success)" in html
         assert "Pocket &lt;the key&gt;." in html
         assert "You pocket &lt;the key&gt; unseen." in html
         assert "<the key>" not in html
