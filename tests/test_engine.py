@@ -43,7 +43,9 @@ async def authenticate(
     await engine._authenticate(client_id, auth_payload.data)
 
 
-async def build_started_game(tmp_path: Path) -> tuple[GameEngine, FakeSender, FakeResolver]:
+async def build_started_game(
+    tmp_path: Path, *, secret_actions_enabled: bool = False
+) -> tuple[GameEngine, FakeSender, FakeResolver]:
     """Build an engine with a started game."""
     sender = FakeSender()
     resolver = FakeResolver()
@@ -57,7 +59,12 @@ async def build_started_game(tmp_path: Path) -> tuple[GameEngine, FakeSender, Fa
         password=settings.server.host_password,
     )
     await engine.process_payload(
-        "host", payload("scenario_init", scenario="A gate blocks the road.")
+        "host",
+        payload(
+            "scenario_init",
+            scenario="A gate blocks the road.",
+            secret_actions_enabled=secret_actions_enabled,
+        ),
     )
     await engine.wait_for_inference()
     await authenticate(

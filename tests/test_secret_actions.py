@@ -501,8 +501,7 @@ def test_secret_preflight_rejection_keeps_both_buffers_empty(tmp_path, monkeypat
 
 def test_committed_secret_is_private_replayable_and_in_html(tmp_path, monkeypatch):
     async def run():
-        engine, sender, resolver = await build_started_game(tmp_path)
-        engine.secret_actions_enabled = True
+        engine, sender, resolver = await build_started_game(tmp_path, secret_actions_enabled=True)
 
         async def plan(actions, current_state):
             return SecretDicePlan(
@@ -681,8 +680,7 @@ def test_opposing_secrets_retry_once_without_reroll_or_publication(tmp_path, mon
 
 def test_paused_secret_round_survives_disconnect_and_host_retry(tmp_path, monkeypatch):
     async def run():
-        engine, sender, resolver = await build_started_game(tmp_path)
-        engine.secret_actions_enabled = True
+        engine, sender, resolver = await build_started_game(tmp_path, secret_actions_enabled=True)
         failing = True
         seen = []
         rolls = []
