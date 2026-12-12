@@ -5,6 +5,18 @@ class LLMResolutionError(RuntimeError):
     """Raised when the LLM cannot produce valid structured output."""
 
 
+class LLMRepairError(LLMResolutionError):
+    """A public-safe error with a bounded, model-only repair hint."""
+
+    def __init__(self, message: str, repair_hint: str):
+        super().__init__(message)
+        self.repair_hint = repair_hint
+
+
+class PrivacyDisclosureError(LLMRepairError):
+    """A protected literal or private mechanic appeared in output."""
+
+
 class LLMOutputTruncatedError(LLMResolutionError):
     """Raised when the provider exhausts the output token limit before completion."""
 

@@ -13,6 +13,7 @@ function send(eventType, data) {
 }
 
 function connectSocket() {
+    resetTyping();
     resetJournalRequests();
     clearTimeout(clientSession.reconnectTimer);
     clearTimeout(clientSession.connectionTimer);
@@ -49,6 +50,7 @@ function connectSocket() {
         if (clientSession.ws !== socket) return;
         clearTimeout(clientSession.connectionTimer);
         clientSession.authenticated = false;
+        resetTyping();
         resetJournalRequests();
         elements.connectionStatus.textContent = "Reconnecting...";
         elements.actionInput.disabled = true;

@@ -106,6 +106,7 @@ function setPlayerOrder(playerOrder = []) {
 }
 
 function renderPlayers(players = []) {
+    pruneTyping(players);
     const connected = players.filter((player) => player.connected).length;
     elements.lobbyPlayerCount.textContent = `${connected} of ${players.length} players connected (including host)`;
     [elements.playerList, elements.lobbyPlayerList].forEach((list) => {
@@ -163,6 +164,96 @@ function syncActions(roundNumber, submittedActions = {}) {
 
 function displayGameTitle(title) {
     return title ? `Anyworld - ${title}` : "Anyworld";
+}
+
+function renderTokenUsage(payload) {
+    elements.tokenUsage.hidden = false;
+    elements.tokenUsage.title = payload.counting_method || "Estimated token usage";
+    const used = Math.max(0, Number(payload.retained_context_tokens) || 0);
+    const limit = Math.max(1, Number(payload.context_window_size) || used || 1);
+    const ratio = Math.min(1, used / limit);
+    elements.tokenChart.style.background =
+        `conic-gradient(var(--accent) ${ratio * 360}deg, var(--border) ${ratio * 360}deg)`;
+    elements.tokenChart.setAttribute("aria-label",
+        `Estimated retained context: ${used.toLocaleString()} of ${limit.toLocaleString()}`);
+    elements.tokenCount.textContent = `≈ ${used.toLocaleString()} / ${limit.toLocaleString()}`;
+
+    const details = document.getElementById("token-details");
+    details.replaceChildren();
+    const addText = (tag, text, className = "") => {
+        const entry = document.createElement(tag);
+        entry.className = className;
+        entry.textContent = text;
+        details.append(entry);
+    };
+    const formatTotal = (value) => value == null ? "unknown" : value.toLocaleString();
+    const formatSeconds = (value) => Number.isFinite(value) && value >= 0
+        ? `${value.toFixed(2)} s` : "unknown";
+    const round = payload.round || {};
+    const game = payload.game || {};
+    const hasRound = Number.isInteger(payload.round_number) && payload.round_number > 0;
+    addText("strong", hasRound ? `Latest reported round: ${payload.round_number}`
+        : "No action round reported", "usage-heading");
+    addText("p", [
+        payload.counting_method || "Retained context is estimated; next input, schema and output are excluded.",
+        `Context limit source: ${payload.context_window_source || "configured"}`,
+        ...(hasRound ? [
+            `Round tokens: ${formatTotal(round.total_tokens)} (input ${formatTotal(round.input_tokens)}, output ${formatTotal(round.completion_tokens)})`,
+            `Round cache reads: ${formatTotal(round.cached_tokens)}`,
+            `llama.cpp processed / reused: ${formatTotal(round.processed_prompt_tokens)} / ${formatTotal(round.reused_prompt_tokens)}`,
+            `Inference attempts: ${formatTotal(round.attempts)} | Errors: ${formatTotal(round.errors)} | Retries: ${formatTotal(round.retries)}`,
+        ] : []),
+        `Game tokens: ${formatTotal(game.total_tokens)}`,
+    ].join("\n"), "usage-summary");
+
+    if (clientSession.isHost && hasRound && payload.round_by_kind) {
+        const labels = {
+            dice: "Dice planning", dice_audit: "Dice audit", round: "Narrative generation",
+            event_audit: "Event audit", chance_rule: "Chance rule", chance_trigger: "Chance trigger",
+            summary: "Context summary", summary_audit: "Summary audit", title: "Scenario title",
+            initial: "Opening narrative",
+        };
+        const table = document.createElement("table");
+        table.className = "usage-breakdown";
+        const header = document.createElement("thead");
+        const headingRow = document.createElement("tr");
+        for (const label of ["Inference phase", "Calls", "Time", "Tokens"]) {
+            const cell = document.createElement("th");
+            cell.setAttribute("scope", "col");
+            cell.textContent = label;
+            headingRow.append(cell);
+        }
+        header.append(headingRow);
+        table.append(header);
+        const body = document.createElement("tbody");
+        for (const [kind, usage] of Object.entries(payload.round_by_kind)) {
+            const row = document.createElement("tr");
+            const label = document.createElement("th");
+            label.setAttribute("scope", "row");
+            label.textContent = labels[kind] || kind;
+            row.append(label);
+            for (const value of [formatTotal(usage.attempts), formatSeconds(usage.latency_seconds), formatTotal(usage.total_tokens)]) {
+                const cell = document.createElement("td");
+                cell.textContent = value;
+                row.append(cell);
+            }
+            body.append(row);
+        }
+        table.append(body);
+        details.append(table);
+        const inference = round.latency_seconds;
+        const work = payload.round_work_seconds;
+        const other = Number.isFinite(inference) && Number.isFinite(work) && inference >= 0 && work >= inference
+            ? work - inference : null;
+        addText("p", [
+            `Inference request time: ${formatSeconds(inference)}`,
+            `Other round processing: ${formatSeconds(other)}`,
+            `Failed round attempts: ${formatTotal(payload.round_failures)}`,
+        ].join("\n"), "usage-summary");
+        addText("strong", `Total round work: ${formatSeconds(work)}`, "usage-heading");
+        addText("p", "Calls include retries; inference time measures elapsed request time, not GPU time. Other processing includes budgeting, tokenization, retry waits, validation and delivery. Round work excludes action collection, time paused for host input and the final usage refresh.", "usage-note");
+    }
+    addText("p", "Unknown token totals indicate missing provider counters. Token counts are not a currency cost.", "usage-note");
 }
 
 function appendScenario(scenario, original = false) {
@@ -239,6 +330,7 @@ function showHostStep(state) {
 
 function applyTurn(activePlayerId, activePlayerName) {
     const ownTurn = activePlayerId === clientSession.clientId;
+    setTypingTurn(ownTurn ? null : activePlayerName || null);
     elements.actionInput.disabled = !ownTurn;
     elements.secretActionInput.disabled = !ownTurn;
     elements.actionSubmitButton.disabled = !ownTurn;
@@ -246,11 +338,12 @@ function applyTurn(activePlayerId, activePlayerName) {
         ? "Enter your action..."
         : `Waiting for ${activePlayerName || "the next turn"}...`;
     if (ownTurn) {
-        elements.actionInput.focus();
+        elements.actionInput.focus({ preventScroll: true });
     }
 }
 
 function applySnapshot(payload) {
+    setTypingTurn();
     clientSession.isHost = payload.is_host;
     elements.retryRoundButton.hidden = !clientSession.isHost || !payload.round_paused;
     elements.actionInput.disabled = true;

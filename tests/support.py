@@ -19,7 +19,7 @@ from logic.models import PreparedResolution
 from logic.presentation import name_resolution
 
 
-def secret_check(required=False, observers=(), contest=""):
+def secret_check(required=False, observers=(), contest="", theft_victim=""):
     return SecretCheck(
         mode="check" if required else "automatic_success",
         obstacle="A guarded obstacle." if required else "",
@@ -27,6 +27,7 @@ def secret_check(required=False, observers=(), contest=""):
         observers=list(observers),
         identifies_actor=bool(observers),
         contest=contest,
+        theft_victim=theft_victim,
     )
 
 
@@ -104,11 +105,11 @@ class FakeResolver:
         pass
 
     async def plan_dice(self, actions, current_state=""):
-        if getattr(actions, "secret_actions", {}):
+        if getattr(actions, "secret_attempts", {}):
             return SecretDicePlan(
                 rolls={name: False for name in actions},
                 hidden_rolls=[],
-                secret_checks={name: secret_check() for name in actions.secret_actions},
+                secret_checks={name: secret_check() for name in actions.secret_attempts},
             )
         return DicePlan(rolls={name: False for name in actions}, hidden_rolls=[])
 
@@ -219,7 +220,10 @@ class FakeClient:
             result = SecretAdjudication(
                 **result.model_dump(),
                 **({} if isinstance(result, SecretRoundResolution) else {"secret_resolutions": {}}),
-                discoveries={name: "" for name in getattr(result, "secret_resolutions", {})},
+                discoveries={
+                    name: ""
+                    for name in schema.model_json_schema()["properties"]["discoveries"]["required"]
+                },
             )
         elif (
             issubclass(schema, RoundResolution)

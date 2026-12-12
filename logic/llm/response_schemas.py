@@ -1,6 +1,7 @@
 """Cached response schemas constrained to the current participants."""
 
 import json
+import re
 from functools import lru_cache
 from typing import Any
 
@@ -28,6 +29,9 @@ def participant_schema(
     private_sources: tuple[str, ...] | None = None,
     secret_names: tuple[str, ...] = (),
     discovered_names: tuple[str, ...] = (),
+    optional_hint_names: tuple[str, ...] = (),
+    discovery_names: tuple[str, ...] | None = None,
+    ooc_names: tuple[str, ...] = (),
 ) -> type[BaseModel]:
     """Constrain generated object keys to the actual party, including empty openings."""
     field = (
@@ -88,12 +92,7 @@ def participant_schema(
                 }
             ),
         )
-    elif (
-        issubclass(base, RoundResolution)
-        and names
-        and not issubclass(base, SecretAdjudication)
-        and not issubclass(base, SecretRoundResolution)
-    ):
+    elif issubclass(base, RoundResolution) and names:
         fields["global_narrative"] = (str, Field(min_length=1))
     elif base is ContextSummary:
         fields["world_state"] = (str, Field(min_length=1))
@@ -123,7 +122,7 @@ def participant_schema(
 
         validators["validate_secret_checks"] = validate_secret_checks
     if issubclass(base, SecretRoundResolution):
-        if not set(secret_names) <= set(names):
+        if not set(secret_names) <= set(names) or not set(ooc_names) <= set(secret_names):
             raise ValueError("Secret recipients must be participating players.")
         fields["secret_resolutions"] = (
             dict[str, str],
@@ -144,11 +143,19 @@ def participant_schema(
                 not text.strip() for text in result.secret_resolutions.values()
             ):
                 raise ValueError("Secret outcomes must exactly match submitted secret actions.")
+            if any(
+                not re.search(r"^\s*OOC:\s*\S", result.secret_resolutions[name], re.I | re.M)
+                for name in ooc_names
+            ):
+                raise ValueError("Every OOC message requires a nonempty OOC: reply.")
             return result
 
         validators["validate_secret_recipients"] = validate_secret_recipients
     if issubclass(base, SecretAdjudication):
-        if not set(discovered_names) <= set(secret_names):
+        discovery_names = secret_names if discovery_names is None else discovery_names
+        if not (set(discovered_names) | set(optional_hint_names)) <= set(
+            discovery_names
+        ) or not set(discovery_names) <= set(secret_names):
             raise ValueError("Discovered actors must be secret submitters.")
         fields["discoveries"] = (
             dict[str, str],
@@ -157,11 +164,15 @@ def participant_schema(
                     "properties": {
                         name: {
                             "type": "string",
-                            **({"minLength": 1} if name in discovered_names else {"enum": [""]}),
+                            **(
+                                {"minLength": 1}
+                                if name in discovered_names
+                                else {} if name in optional_hint_names else {"enum": [""]}
+                            ),
                         }
-                        for name in secret_names
+                        for name in discovery_names
                     },
-                    "required": list(secret_names),
+                    "required": list(discovery_names),
                     "additionalProperties": False,
                 }
             ),
@@ -169,10 +180,18 @@ def participant_schema(
 
         @model_validator(mode="after")
         def validate_discoveries(result):
-            if set(result.discoveries) != set(secret_names):
-                raise ValueError("Discoveries must exactly match secret submitters.")
+            if set(result.discoveries) != set(discovery_names):
+                raise ValueError("Discoveries must exactly match in-world secret attempts.")
             if any(
-                not text.strip() if name in discovered_names else text != ""
+                (
+                    not text.strip()
+                    if name in discovered_names
+                    else (
+                        (bool(text) and not text.strip())
+                        if name in optional_hint_names
+                        else text != ""
+                    )
+                )
                 for name, text in result.discoveries.items()
             ):
                 raise ValueError("Only authorized discoveries may be nonempty.")

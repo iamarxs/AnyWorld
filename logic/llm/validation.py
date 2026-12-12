@@ -1,6 +1,7 @@
 """Validate structured output and protect private guidance and rolls."""
 
 import logging
+import json
 import re
 from html import unescape
 
@@ -12,11 +13,82 @@ from core.schemas import (
     RoundResolution,
     ChanceEventResult,
     SecretRoundResolution,
+    StructuredChanceRule,
 )
-from .errors import LLMResolutionError
-from logic.dice import non_percentage_guidance_lines
+from .errors import LLMResolutionError, PrivacyDisclosureError
+from logic.dice import non_percentage_guidance_lines, structured_rule_text
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _matches(normalized: str, fragment: str) -> bool:
+    return bool(re.search(r"(?<!\w)" + re.escape(fragment) + r"(?!\w)", normalized))
+
+
+def _fragments(text: str) -> set[str]:
+    return {_normalize(part) for part in re.split(r"[.!?\n]+", text) if len(part.strip()) >= 4}
+
+
+def _effect_fragments(effect: str) -> set[str]:
+    """Protect isolated authored dialogue as well as whole event sentences before occurrence."""
+    fragments = _fragments(effect)
+    for match in re.finditer(r'"([^"\n]+)"|\u201c([^\u201d\n]+)\u201d', effect):
+        fragments.update(_fragments(match.group(1) or match.group(2)))
+    return fragments
+
+
+def _narrative_text(result: RoundResolution) -> str:
+    return " ".join([result.global_narrative, *result.player_resolutions.values()])
+
+
+def chance_effect_authorized(
+    rule: StructuredChanceRule | None,
+    events: list[ChanceEventResult] | None,
+    recipient: str | None = None,
+) -> bool:
+    """Only this configured rule's authoritative successful occurrence licenses its effect."""
+    target = f"{' '.join(recipient.split())} matched the normalized trigger" if recipient else None
+    return rule is not None and any(
+        event.occurred
+        and event.event.source_rule.strip() == structured_rule_text(rule).strip()
+        and event.event.chance_percent == rule.chance_percent
+        and event.roll <= rule.chance_percent
+        and (recipient is None or rule.scope == "shared" or event.event.occurrence == target)
+        for event in events or []
+    )
+
+
+def matched_event_effect_fragments(
+    result: RoundResolution,
+    rule: StructuredChanceRule | None,
+    events: list[ChanceEventResult] | None,
+    recipient: str | None = None,
+) -> frozenset[str]:
+    """Collect only authorized effect text actually present in the supplied audience view."""
+    if rule is None or not chance_effect_authorized(rule, events, recipient):
+        return frozenset()
+    normalized = _normalize(_narrative_text(result))
+    return frozenset(part for part in _effect_fragments(rule.effect) if _matches(normalized, part))
+
+
+def references_revealed_effect(result: RoundResolution, revealed: frozenset[str]) -> bool:
+    """Identify a reference that needs a historical-versus-new-occurrence check."""
+    normalized = _normalize(_narrative_text(result))
+    return any(_matches(normalized, fragment) for fragment in revealed)
+
+
+def _disclosure(message: str, category: str, fragment: str) -> PrivacyDisclosureError:
+    # Never attach the matched private text to str(exc), which reaches ordinary logs.
+    excerpt = json.dumps(fragment[:200], ensure_ascii=False)
+    return PrivacyDisclosureError(
+        message,
+        f"Remove the {category} matched in the rejected prose: {excerpt}. "
+        "Keep the same authorized events and outcomes; describe only observable facts.",
+    )
 
 
 def check_semantics(result: BaseModel, names: tuple[str, ...] | None) -> None:
@@ -37,11 +109,6 @@ def check_semantics(result: BaseModel, names: tuple[str, ...] | None) -> None:
         ):
             raise LLMResolutionError("Summary contains empty or unknown player state.")
     if isinstance(result, RoundResolution):
-        if isinstance(result, SecretRoundResolution) and result.global_narrative != "":
-            if not result.global_narrative.strip():
-                raise LLMResolutionError(
-                    "A secret-round public narrative must be empty or contain prose."
-                )
         for text in (
             result.global_narrative,
             *result.player_resolutions.values(),
@@ -67,7 +134,7 @@ def check_semantics(result: BaseModel, names: tuple[str, ...] | None) -> None:
                     "Narrative must be plain prose without markup or technical status "
                     "messages; describe disconnects only through in-world consequences."
                 )
-        if not result.global_narrative.strip() and not isinstance(result, SecretRoundResolution):
+        if not result.global_narrative.strip():
             raise LLMResolutionError("Model returned empty required narrative content.")
         if names is not None and set(result.player_resolutions) != set(names):
             raise LLMResolutionError("Invalid resolution participants.")
@@ -91,6 +158,10 @@ def check_public_output(
     guidance: str,
     public_rolls: dict[str, int] | None = None,
     private_events: list[ChanceEventResult] | None = None,
+    *,
+    chance_rule: StructuredChanceRule | None = None,
+    revealed_effect_fragments: frozenset[str] = frozenset(),
+    recipient: str | None = None,
 ) -> None:
     """Reject direct guidance echoes and explicit hidden dice disclosures.
 
@@ -98,37 +169,71 @@ def check_public_output(
     a secret. Prompt instructions still distinguish observable consequences, and
     this check runs before the result can enter public events or retained history.
     """
-    text = " ".join([result.global_narrative, *result.player_resolutions.values()])
-    normalized = " ".join(text.casefold().split())
-    fragments = re.split(r"[.!?\n]+", guidance)
+    text = _narrative_text(result)
+    normalized = _normalize(text)
+    protected_guidance = guidance
+    mechanics_fragments = set()
+    if chance_rule is not None:
+        serialized = structured_rule_text(chance_rule)
+        # Remove exactly the canonical structured rule, not guessed lines or quoted text.
+        if guidance == serialized:
+            protected_guidance = ""
+        elif guidance.endswith("\n" + serialized):
+            protected_guidance = guidance[: -len(serialized) - 1]
+        mechanics = serialized.removesuffix(f"; effect: {chance_rule.effect}")
+        mechanics_fragments.add(_normalize(mechanics))
+        for label, value in (
+            ("scope", chance_rule.scope),
+            ("cadence", chance_rule.cadence),
+            ("trigger", chance_rule.trigger),
+            ("eligibility", chance_rule.eligibility),
+            ("chance_percent", str(chance_rule.chance_percent)),
+        ):
+            if value:
+                # A condition can itself describe a public action. Protect its rule label,
+                # not isolated sentences that legitimately occur in-world.
+                mechanics_fragments.add(_normalize(f"{label}: {value}"))
+    secret_source = guidance
+    if chance_rule is not None and not secret_source.endswith(serialized):
+        secret_source += "\n" + serialized
     secret_literals = re.findall(
         r"(?:password|passphrase|secret(?:\s+(?:code|word))?|pin|token|salainen\s+tunnus|"
         r"秘密の合言葉|秘密口令)\s*(?:is|=|:|on|は|是)\s*[\"']?([^\s\"'.,;!?]+)",
-        guidance,
+        secret_source,
         re.IGNORECASE,
     )
-    if any(
-        re.search(
+    for value in secret_literals:
+        if re.search(
             (
                 re.escape(value.casefold())
                 if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", value)
                 else r"(?<!\w)" + re.escape(value.casefold()) + r"(?!\w)"
             ),
             normalized,
-        )
-        for value in secret_literals
+        ):
+            raise _disclosure(
+                "Model output disclosed a named private secret; no result committed.",
+                "named private literal",
+                value,
+            )
+    for fragment in sorted(_fragments(protected_guidance) | mechanics_fragments):
+        if _matches(normalized, fragment):
+            raise _disclosure(
+                "Model output disclosed private guidance; no result committed.",
+                "private guidance fragment",
+                fragment,
+            )
+    if chance_rule is not None and not chance_effect_authorized(
+        chance_rule, private_events, recipient
     ):
-        raise LLMResolutionError(
-            "Model output disclosed a named private secret; no result committed."
-        )
-    if any(
-        len(fragment.strip()) >= 4
-        and re.search(
-            r"(?<!\w)" + re.escape(" ".join(fragment.casefold().split())) + r"(?!\w)", normalized
-        )
-        for fragment in fragments
-    ):
-        raise LLMResolutionError("Model output disclosed private guidance; no result committed.")
+        for fragment in sorted(_effect_fragments(chance_rule.effect) - revealed_effect_fragments):
+            if _matches(normalized, fragment):
+                raise _disclosure(
+                    "Model output disclosed an unrevealed private event effect; "
+                    "no result committed.",
+                    "unrevealed event fragment",
+                    fragment,
+                )
     for name, value in private_rolls.items():
         if value in (public_rolls or {}).values() and not re.search(
             rf"(?:hidden|private|secret|{re.escape(name)})[^.!?\n]{{0,80}}\b{value}\b",
@@ -139,10 +244,21 @@ def check_public_output(
         if re.search(
             rf"\b(?:rolled?|check|d100|dice)\b[^.!?\n]{{0,80}}\b{value}\b", text, re.IGNORECASE
         ) or re.search(rf"\b{value}\s*/\s*100\b", text):
-            raise LLMResolutionError("Model output disclosed a private check; no result committed.")
-    for event in private_events or []:
-        if re.search(rf"\b{event.event.chance_percent}\s*(?:%|percent\b)", text, re.IGNORECASE):
-            raise LLMResolutionError("Model output disclosed a private event probability.")
+            raise _disclosure(
+                "Model output disclosed a private check; no result committed.",
+                "private roll value",
+                str(value),
+            )
+    percentages = {event.event.chance_percent for event in private_events or []}
+    if chance_rule is not None:
+        percentages.add(chance_rule.chance_percent)
+    for percentage in percentages:
+        if re.search(rf"\b{percentage}\s*(?:%|percent\b)", text, re.IGNORECASE):
+            raise _disclosure(
+                "Model output disclosed a private event probability.",
+                "private event probability",
+                f"{percentage}%",
+            )
 
 
 def normalize_hidden_roll_sources(plan: DicePlan, guidance: str) -> DicePlan:

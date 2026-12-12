@@ -40,6 +40,8 @@ def secret_outcomes(checks: dict[str, SecretCheck], dice: dict[str, int]) -> dic
             "obstacle": check.obstacle,
             "contest": check.contest,
         }
+        if check.theft_victim:
+            outcomes[name]["theft_victim"] = check.theft_victim
     for contest in {check.contest for check in checks.values()} - {""}:
         contenders = [name for name, check in checks.items() if check.contest == contest]
         if len(contenders) < 2:
@@ -51,6 +53,9 @@ def secret_outcomes(checks: dict[str, SecretCheck], dice: dict[str, int]) -> dic
                 outcomes[name]["outcome"] = "failure"
                 if outcomes[name]["discovery"] == "optional_hint":
                     outcomes[name]["discovery"] = "none"
+    for name, check in checks.items():
+        if check.theft_victim and outcomes[name]["outcome"] == "failure":
+            outcomes[name]["discovery"] = "exposed" if check.identifies_actor else "clue"
     return outcomes
 
 
@@ -61,7 +66,7 @@ def discovery_entries(discoveries, outcomes, names):
     entries = {}
     for actor, outcome in outcomes.items():
         text = discoveries[actor]
-        if outcome["discovery"] == "clue" and re.search(
+        if outcome["discovery"] in {"clue", "optional_hint"} and re.search(
             r"(?<!\w)" + re.escape(actor) + r"(?!\w)", text, re.IGNORECASE
         ):
             raise LLMResolutionError(
@@ -69,12 +74,25 @@ def discovery_entries(discoveries, outcomes, names):
                 "without naming or identifying its actor."
             )
         if outcome["discovery"] in {"exposed", "clue"}:
-            if not text.strip():
+            if not text.strip() or text.strip().casefold().rstrip(".") in {
+                "none",
+                "no discoveries",
+                "discoveries: none",
+                "discovery: none",
+            }:
                 raise LLMResolutionError(f"The authorized discovery for {actor} is missing.")
+        elif outcome["discovery"] == "optional_hint":
+            if text and not text.strip():
+                raise LLMResolutionError("An optional hint must be empty or contain prose.")
         elif text:
-            raise LLMResolutionError("Only mandatory discoveries belong in discoveries.")
+            raise LLMResolutionError("Only authorized discoveries belong in discoveries.")
         if text:
             # NPC discoveries are narrated in the actor's entry, never an invented player target.
-            recipient = next((name for name in outcome["observers"] if name in names), actor)
+            victim = outcome.get("theft_victim")
+            recipient = (
+                (victim if victim in names else actor)
+                if victim
+                else next((name for name in outcome["observers"] if name in names), actor)
+            )
             entries.setdefault(recipient, []).append(text)
     return entries

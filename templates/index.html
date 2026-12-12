@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Anyworld</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=29">
+  <link rel="stylesheet" href="/static/css/style.css?v=34">
   <link rel="icon" type="image/png" href="/static/favicon/favicon-96x96.png" sizes="96x96" />
   <link rel="shortcut icon" href="/static/favicon/favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png" />
@@ -21,6 +21,7 @@
       </div>
       <div id="chat-messages" aria-label="Party chat" aria-live="polite"></div>
       <form id="chat-form">
+        <span id="chat-typing" class="typing-indicator" role="status" hidden></span>
         <input id="chat-input" maxlength="1000" autocomplete="off" placeholder="Chat with the party..."
           aria-label="Chat message">
       </form>
@@ -42,13 +43,16 @@
     </section>
     <form id="input-pane">
       <div id="regular-action-controls">
+        <span id="action-typing" class="typing-indicator" role="status" hidden></span>
         <label for="action-input">Regular action (required)</label>
         <input type="text" id="action-input" maxlength="4000" disabled autocomplete="off"
           placeholder="Waiting for your turn..." aria-label="Your character action">
       </div>
       <div id="secret-action-controls" hidden>
         <label for="secret-action-input">Secret action (optional, only you see the response)</label>
-        <input type="text" id="secret-action-input" maxlength="4000" autocomplete="off">
+        <input type="text" id="secret-action-input" maxlength="4000" autocomplete="off"
+          placeholder="Example: Pocket the key. Or OOC: Can I ask you something?"
+          title="Use OOC: to message the AI privately; after an action, OOC: starts a separate message.">
       </div>
       <button type="submit">Submit actions</button>
     </form>
@@ -76,7 +80,8 @@
           <textarea id="scenario-input" maxlength="20000" required></textarea>
           <label><input type="checkbox" id="secret-actions-enabled" aria-describedby="secret-actions-help"> Enable secret actions <span class="beta-warning">BETA - May not work fully, especially with smaller models</span></label>
           <p id="secret-actions-help">Each turn requires a regular action and allows an optional secret action.
-            Secret replies are visible only to the player taking the action. The full HTML log records everything.</p>
+            Use OOC: in the secret field to message the AI directly. Secret replies are visible only to the sender.
+            The full HTML log records everything.</p>
           <fieldset aria-describedby="chance-rule-tips">
             <legend>Chance-based event rule (optional)</legend>
             <p id="chance-rule-tips">Set the chance of an event happening and describe its effect.
@@ -193,12 +198,13 @@
   <div id="connection-status" role="status">Connecting...</div>
   <script src="/static/js/state.js?v=secret-7"></script>
   <script src="/static/js/identity.js?v=secret-6"></script>
-  <script src="/static/js/rendering.js?v=secret-8"></script>
-  <script src="/static/js/transport.js?v=recovery-4"></script>
+  <script src="/static/js/typing.js?v=1"></script>
+  <script src="/static/js/rendering.js?v=secret-11"></script>
+  <script src="/static/js/transport.js?v=recovery-5"></script>
   <script src="/static/js/accessibility.js?v=recovery-2"></script>
   <script src="/static/js/journal.js?v=secret-6"></script>
   <script src="/static/js/scenarios.js?v=5"></script>
-  <script src="/static/js/app.js?v=secret-7"></script>
+  <script src="/static/js/app.js?v=secret-9"></script>
 </body>
 
 </html>

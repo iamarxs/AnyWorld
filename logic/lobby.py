@@ -3,12 +3,19 @@
 import hashlib
 import hmac
 import logging
+from time import monotonic
 from collections.abc import Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from core.config import settings
-from core.schemas import ClientPayload, ServerEvent, StructuredChanceRule, ScenarioInput
+from core.schemas import (
+    ClientPayload,
+    ServerEvent,
+    StructuredChanceRule,
+    ScenarioInput,
+    TypingInput,
+)
 from logic.dice import combine_private_guidance
 from logic.models import GameState, Player
 from logic.journal import PrivateJournal
@@ -170,6 +177,40 @@ class LobbyMixin:
         await self._broadcast(
             ServerEvent(type="chat_echo", payload={"name": player.name, "chat": message})
         )
+
+    async def _typing(self: "GameEngine", client_id: str, data: dict[str, object]) -> None:
+        """Relay short-lived, rate-limited activity, never input text or journal events."""
+        request = TypingInput.model_validate(data)
+        async with self.lock:
+            player = self.players.get(client_id)
+            if not CURRENT_OWNER.get()() or player is None or not player.is_connected:
+                return
+            if request.channel == "action" and (
+                self.state is not GameState.ACTIVE_TURN
+                or self.active_player_id != client_id
+                or client_id in self.round_buffer
+                or request.round_number != self.round_counter + 1
+            ):
+                return
+            key = (client_id, request.channel)
+            now = monotonic()
+            if now - self.typing_last.get(key, float("-inf")) < 0.75:
+                return
+            self.typing_last[key] = now
+            event = ServerEvent(
+                type="typing",
+                payload={
+                    "session_id": self.session_id,
+                    "name": player.name,
+                    "channel": request.channel,
+                    **(
+                        {"round_number": request.round_number}
+                        if request.channel == "action"
+                        else {}
+                    ),
+                },
+            )
+        await self.sender.broadcast_except(client_id, event)
 
     async def _initialize_scenario(
         self: "GameEngine", client_id: str, data: dict[str, object]

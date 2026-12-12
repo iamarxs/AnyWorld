@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 import secrets
+import re
 from enum import Enum, auto
 from typing import Any, Protocol
 
@@ -21,6 +22,7 @@ class Participant:
     departed: bool
     returned: bool
     connection_version: int
+    is_host: bool = False
 
 
 class RoundActions(dict[str, str]):
@@ -39,6 +41,20 @@ class RoundActions(dict[str, str]):
         self.secret_checks: dict[str, SecretCheck] = {}
         if not self.secret_actions.keys() <= self.keys():
             raise ValueError("Secret actions require a participating player.")
+        self.secret_attempts: dict[str, str] = {}
+        self.ooc_messages: dict[str, str] = {}
+        for name, text in self.secret_actions.items():
+            marker = re.search(r"(?<!\S)OOC:", text, re.IGNORECASE)
+            if marker is None:
+                self.secret_attempts[name] = text
+                continue
+            attempt = text[: marker.start()].strip()
+            message = text[marker.end() :].strip()
+            if not message:
+                raise ValueError("OOC: requires a message to the AI.")
+            if attempt:
+                self.secret_attempts[name] = attempt
+            self.ooc_messages[name] = message
 
 
 @dataclass(slots=True)
@@ -61,6 +77,8 @@ class PreparedResolution:
     history: tuple[dict[str, str], ...] = ()
     names: tuple[str, ...] = ()
     revision: int = 0
+    revealed_effect_fragments: frozenset[str] = frozenset()
+    private_effect_fragments: tuple[tuple[str, frozenset[str]], ...] = ()
 
 
 class GameState(Enum):

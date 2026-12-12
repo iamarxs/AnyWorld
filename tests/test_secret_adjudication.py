@@ -52,6 +52,7 @@ def test_no_roll_is_not_roll_zero_and_unavailable_is_not_automatic_success():
         observers=[],
         identifies_actor=False,
         contest="",
+        theft_victim="",
     )
     assert secret_outcomes({"Alice": unavailable}, {})["Alice"]["outcome"] == "unavailable"
     with pytest.raises(LLMResolutionError):
@@ -123,6 +124,45 @@ def test_alarm_can_reveal_a_clue_without_identifying_the_actor():
         )
 
 
+def test_optional_hint_is_projected_only_when_observed():
+    outcome = secret_outcomes({"Alice": secret_check(True, ("Bob",))}, {"Alice": 81})
+    assert outcome["Alice"]["discovery"] == "optional_hint"
+    clue = "Bob catches a brief movement nearby."
+    assert discovery_entries({"Alice": clue}, outcome, ("Alice", "Bob")) == {"Bob": [clue]}
+    assert discovery_entries({"Alice": ""}, outcome, ("Alice", "Bob")) == {}
+    with pytest.raises(LLMResolutionError, match="anonymous"):
+        discovery_entries({"Alice": "Bob sees Alice move."}, outcome, ("Alice", "Bob"))
+    with pytest.raises(LLMResolutionError, match="empty or contain prose"):
+        discovery_entries({"Alice": " "}, outcome, ("Alice", "Bob"))
+    perfect = secret_outcomes({"Alice": secret_check(True, ("Bob",))}, {"Alice": 96})
+    with pytest.raises(LLMResolutionError, match="authorized"):
+        discovery_entries({"Alice": clue}, perfect, ("Alice", "Bob"))
+
+
+@pytest.mark.parametrize("identifies_actor", [True, False])
+def test_failed_pickpocket_notifies_the_victim_even_above_catastrophic_threshold(identifies_actor):
+    check = secret_check(True, ("Witness", "Bob"), theft_victim="Bob").model_copy(
+        update={"identifies_actor": identifies_actor}
+    )
+    contract = secret_outcomes({"Alice": check}, {"Alice": 27})
+    assert contract["Alice"]["outcome"] == "failure"
+    assert contract["Alice"]["discovery"] == ("exposed" if identifies_actor else "clue")
+    for missing in ("", "Discoveries: none."):
+        with pytest.raises(LLMResolutionError, match="missing"):
+            discovery_entries({"Alice": missing}, contract, ("Alice", "Witness", "Bob"))
+    text = (
+        "Bob catches Alice reaching into his pocket."
+        if identifies_actor
+        else "Bob feels a hand tug at his pocket."
+    )
+    assert discovery_entries({"Alice": text}, contract, ("Alice", "Witness", "Bob")) == {
+        "Bob": [text]
+    }
+    assert secret_outcomes({"Alice": check}, {"Alice": 96})["Alice"]["discovery"] == "none"
+    with pytest.raises(ValidationError, match="theft victim"):
+        SecretCheck.model_validate({**check.model_dump(), "theft_victim": "Absent owner"})
+
+
 @pytest.mark.parametrize("provider", ["compatible", "openai"])
 def test_discovery_schema_cannot_emit_none_or_denials_for_unobserved_actions(provider):
     schema = participant_schema(
@@ -131,7 +171,7 @@ def test_discovery_schema_cannot_emit_none_or_denials_for_unobserved_actions(pro
     props = schema.model_json_schema()["properties"]
     assert props["discoveries"]["properties"]["Alice"]["enum"] == [""]
     data = dict(
-        global_narrative="",
+        global_narrative="The party waits.",
         player_resolutions={"Alice": "Waits.", "Bob": "Waits."},
         secret_resolutions={"Alice": "You take the key."},
         discoveries={"Alice": ""},
@@ -143,12 +183,38 @@ def test_discovery_schema_cannot_emit_none_or_denials_for_unobserved_actions(pro
     schema(**{**data, "global_narrative": "The northern route is now known."})
 
 
-@pytest.mark.parametrize("roll", [None, 0, 96])
+@pytest.mark.parametrize("provider", ["compatible", "openai"])
+def test_optional_hint_schema_permits_empty_or_observed_clue(provider):
+    schema = participant_schema(
+        SecretAdjudication,
+        ("Alice", "Bob"),
+        provider=provider,
+        secret_names=("Alice",),
+        optional_hint_names=("Alice",),
+    )
+    prop = schema.model_json_schema()["properties"]["discoveries"]["properties"]["Alice"]
+    assert prop == {"type": "string"}
+    data = dict(
+        global_narrative="The party waits.",
+        player_resolutions={"Alice": "Waits.", "Bob": "Waits."},
+        secret_resolutions={"Alice": "You take the key."},
+    )
+    for clue in ("", "Bob catches a brief movement nearby."):
+        schema(**data, discoveries={"Alice": clue})
+    with pytest.raises(ValidationError):
+        schema(**data, discoveries={"Alice": " "})
+
+
+@pytest.mark.parametrize("roll", [None, 0, 27, 81, 96])
 def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monkeypatch, roll):
     monkeypatch.setattr(settings.llm, "context_window_size", 32_768)
 
     async def run():
-        discovery = "Bob catches Alice trying to take the brass key." if roll == 0 else ""
+        discovery = {
+            0: "Bob catches Alice trying to take the brass key.",
+            27: "Bob catches Alice trying to take the brass key.",
+            81: "Bob catches a brief movement nearby.",
+        }.get(roll, "")
         facts = RoundResolution(
             player_resolutions={
                 "Alice": "Alice asks about tea and receives a yes.",
@@ -162,8 +228,12 @@ def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monk
             secret_resolutions={
                 "Alice": (
                     "PRIVATE_OUTCOME: the attempt fails."
-                    if roll == 0
-                    else "PRIVATE_OUTCOME: the key is yours."
+                    if roll in (0, 27)
+                    else (
+                        "PRIVATE_OUTCOME: the key is yours; Bob notices a brief movement."
+                        if roll == 81
+                        else "PRIVATE_OUTCOME: the key is yours. Discoveries: none."
+                    )
                 )
             },
         )
@@ -173,13 +243,15 @@ def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monk
             schema = call["response_format"]
             requests.append(schema)
             if schema is AuditVerdict:
+                if roll == 81:
+                    assert "matching anonymous" in call["messages"][-1]["content"]
                 return AuditVerdict(preserved=True, corrections=[])
             if issubclass(schema, SecretAdjudication):
                 from logic.llm.prompts import SECRET_ADJUDICATION_SYSTEM, SECRET_OUTCOME_RULES
 
                 assert call["messages"][0]["content"] == SECRET_ADJUDICATION_SYSTEM
                 assert SECRET_OUTCOME_RULES in call["messages"][-1]["content"]
-                return proposal
+                return schema.model_validate(proposal.model_dump())
             raise AssertionError(f"Unexpected generation schema: {schema}")
 
         manager = LLMContextManager(FakeClient(respond))
@@ -193,7 +265,11 @@ def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monk
             {"Alice": "Ask about tea.", "Bob": "Read the chart."}, {}, {"Alice": "PRIVATE_ATTEMPT"}
         )
         actions.secret_checks = {
-            "Alice": secret_check(roll is not None, ("Bob",) if roll is not None else ())
+            "Alice": secret_check(
+                roll is not None,
+                ("Bob",) if roll is not None else (),
+                theft_victim="Bob" if roll == 27 else "",
+            )
         }
         actions.secret_dice = {} if roll is None else {"Alice": roll}
         before = list(manager.history)
@@ -208,8 +284,10 @@ def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monk
         if discovery:
             assert public["Bob"].endswith(discovery)
         assert "PRIVATE_OUTCOME" not in json.dumps(public)
+        assert "Discoveries: none" not in staged.result.secret_resolutions["Alice"]
         manager.commit_resolution(staged)
         assert "PRIVATE_OUTCOME" in manager.history[-1]["content"]
+        assert "Discoveries: none" not in manager.history[-1]["content"]
         await manager.close()
 
     asyncio.run(run())
@@ -220,28 +298,63 @@ def test_secret_round_schema_and_validation_allow_an_uneventful_public_update():
     from core.schemas import SecretRoundResolution
 
     schema = participant_schema(SecretRoundResolution, ("Alice", "Bob"), secret_names=("Alice",))
-    result = schema(
+    data = dict(
         player_resolutions={"Alice": "Alice waits.", "Bob": "Bob waits."},
-        global_narrative="",
+        global_narrative="The party continues waiting.",
         secret_resolutions={"Alice": "You quietly take the key."},
     )
+    result = schema(**data)
     check_semantics(result, ("Alice", "Bob"))
-    with pytest.raises(LLMResolutionError, match="empty or contain prose"):
-        check_semantics(
-            schema(
-                player_resolutions={"Alice": "Alice waits.", "Bob": "Bob waits."},
-                global_narrative=" ",
-                secret_resolutions={"Alice": "You quietly take the key."},
-            ),
-            ("Alice", "Bob"),
+    with pytest.raises(ValidationError):
+        schema(**{**data, "global_narrative": ""})
+    for blank in ("", " "):
+        with pytest.raises(LLMResolutionError, match="empty required narrative"):
+            check_semantics(
+                SecretRoundResolution(**{**data, "global_narrative": blank}), ("Alice", "Bob")
+            )
+
+
+def test_missing_shared_result_is_repaired_before_commit(monkeypatch):
+    monkeypatch.setattr(settings.llm, "context_window_size", 32_768)
+    monkeypatch.setattr(settings.llm, "max_retries", 1)
+
+    async def run():
+        calls = []
+
+        def respond(call):
+            schema = call["response_format"]
+            if schema is AuditVerdict:
+                return AuditVerdict(preserved=True, corrections=[])
+            assert issubclass(schema, SecretAdjudication)
+            calls.append(call)
+            return SecretAdjudication(
+                global_narrative=(
+                    "" if len(calls) == 1 else "The conversation continues over drinks."
+                ),
+                player_resolutions={"Alice": "Alice denies the claim.", "Bob": "Bob takes a sip."},
+                secret_resolutions={},
+                discoveries={},
+            )
+
+        manager = LLMContextManager(FakeClient(respond))
+        manager.configure_secret_actions(True)
+        manager.set_genesis("A tavern.")
+        staged = await manager.stage_resolution(
+            RoundActions({"Alice": "Deny it.", "Bob": "Sip."}, {}), {}, set()
         )
+        assert manager.history == [] and len(calls) == 2
+        assert staged.result.global_narrative == "The conversation continues over drinks."
+        manager.commit_resolution(staged)
+        assert "The conversation continues" in manager.history[-1]["content"]
+        await manager.close()
+
+    asyncio.run(run())
 
 
 def test_automatic_secret_does_not_sample_dice_in_engine(tmp_path, monkeypatch):
     async def run():
         engine, sender, resolver = await build_started_game(tmp_path)
         engine.secret_actions_enabled = True
-        previous_state = engine.current_scenario_state
 
         def unexpected_roll():
             raise AssertionError("No action needs a roll")
@@ -254,7 +367,7 @@ def test_automatic_secret_does_not_sample_dice_in_engine(tmp_path, monkeypatch):
             return PreparedResolution(
                 SecretRoundResolution(
                     player_resolutions={name: "Waits at the door." for name in actions},
-                    global_narrative="",
+                    global_narrative="They wait at the door.",
                     secret_resolutions={"Host": "You take the key unnoticed."},
                 )
             )
@@ -267,7 +380,11 @@ def test_automatic_secret_does_not_sample_dice_in_engine(tmp_path, monkeypatch):
         await engine.process_payload("player", payload("action", action="Wait."))
         await engine.wait_for_inference()
         assert engine.round_counter == 1
-        assert engine.current_scenario_state == previous_state
+        assert engine.current_scenario_state == "They wait at the door."
+        assert (
+            sender.events_of_type("state_update")[-1].payload["global_narrative"]
+            == "They wait at the door."
+        )
         assert sender.events_of_type("secret_result")[0].payload["dice_result"] is None
         await engine.shutdown()
 

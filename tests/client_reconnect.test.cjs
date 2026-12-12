@@ -5,7 +5,7 @@ const { randomUUID, createHash, webcrypto } = require("node:crypto");
 const vm = require("node:vm");
 const path = require("node:path");
 
-const source = ["state", "identity", "rendering", "transport", "accessibility", "journal", "scenarios", "app"]
+const source = ["state", "identity", "typing", "rendering", "transport", "accessibility", "journal", "scenarios", "app"]
     .map((name) => readFileSync(path.join(__dirname, `../static/js/${name}.js`), "utf8"))
     .join("\n");
 
@@ -117,6 +117,118 @@ async function joined(local, session) {
     tab.accept();
     return tab;
 }
+
+test("typing events are throttled and send no draft or secret text", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    socket.receive("turn_directive", { round_number: 1,
+        active_player_id: socket.url.split("/").at(-1), active_player_name: "Arxs" });
+    const chat = tab.node("chat-input");
+    chat.value = "Private draft";
+    chat.listeners.input();
+    chat.listeners.input();
+    const action = tab.node("action-input");
+    action.value = "Waiting at gate";
+    action.listeners.input();
+    const secret = tab.node("secret-action-input");
+    secret.value = "Hidden plan";
+    secret.listeners.input();
+    assert.deepEqual(socket.sent.filter(event => event.event_type === "typing"), [
+        { event_type: "typing", data: { channel: "chat" } },
+        { event_type: "typing", data: { channel: "action", round_number: 1 } },
+    ]);
+    socket.receive("turn_directive", { round_number: 1,
+        active_player_id: "other", active_player_name: "Eska" });
+    action.listeners.input();
+    assert.equal(socket.sent.filter(event => event.event_type === "typing").length, 2);
+});
+
+test("typing indicators expire, clear on submissions and ignore stale action turns", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    const chat = tab.node("chat-typing");
+    const action = tab.node("action-typing");
+    socket.receive("typing", { name: "Eska", channel: "chat" });
+    assert.match(chat.textContent, /Eska is typing/);
+    socket.receive("typing", { name: "Mira", channel: "chat" });
+    assert.match(chat.textContent, /Eska and Mira are typing/);
+    socket.receive("chat_echo", { name: "Eska", chat: "Hello" });
+    assert.match(chat.textContent, /Mira is typing/);
+    tab.runTimer(4000);
+    assert.equal(chat.hidden, true);
+    socket.receive("turn_directive", { round_number: 2, active_player_id: "other", active_player_name: "Eska" });
+    socket.receive("typing", { name: "Eska", channel: "action", round_number: 1 });
+    assert.equal(action.hidden, true);
+    socket.receive("typing", { name: "Eska", channel: "action", round_number: 2 });
+    assert.match(action.textContent, /Eska is typing/);
+    socket.receive("action_echo", { round_number: 2, player_name: "Eska", action: "Wait" });
+    assert.equal(action.hidden, true);
+    socket.receive("typing", { name: "Eska", channel: "action", round_number: 2 });
+    assert.equal(action.hidden, true);
+    socket.receive("typing", { name: "Eska", channel: "chat" });
+    socket.close();
+    assert.equal(chat.hidden, true);
+    assert.equal(action.hidden, true);
+});
+
+function usageText(tab) {
+    function collect(entry) {
+        return [entry.textContent, ...entry.children.map(collect)].filter(Boolean).join("\n");
+    }
+    return collect(tab.node("token-details"));
+}
+
+test("host statistics identify the measured round and separate inference from other work", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    tab.accept(socket, "Arxs", "private-token", true);
+    tab.session.roundNumber = 13;
+    socket.receive("token_usage", {
+        round_number: 12, round_work_seconds: 88, round_failures: 0,
+        retained_context_tokens: 5000, context_window_size: 32000,
+        round: { attempts: 5, errors: 1, retries: 1, latency_seconds: 70, total_tokens: null },
+        game: { total_tokens: 12345 },
+        round_by_kind: {
+            dice: { attempts: 1, latency_seconds: 8, total_tokens: 100 },
+            dice_audit: { attempts: 1, latency_seconds: 12, total_tokens: 200 },
+            round: { attempts: 2, latency_seconds: 35, total_tokens: null },
+            event_audit: { attempts: 1, latency_seconds: 15, total_tokens: 300 },
+        },
+    });
+    const details = usageText(tab);
+    assert.match(details, /Latest reported round: 12/);
+    assert.match(details, /Inference attempts: 5 \| Errors: 1 \| Retries: 1/);
+    assert.match(details, /Dice planning\n1\n8\.00 s\n100/);
+    assert.match(details, /Dice audit\n1\n12\.00 s\n200/);
+    assert.match(details, /Narrative generation\n2\n35\.00 s\nunknown/);
+    assert.match(details, /Event audit\n1\n15\.00 s\n300/);
+    assert.match(details, /Inference request time: 70\.00 s/);
+    assert.match(details, /Other round processing: 18\.00 s/);
+    assert.match(details, /Total round work: 88\.00 s/);
+    assert.match(details, /Round tokens: unknown/);
+    assert.doesNotMatch(details, /Latest reported round: 13/);
+});
+
+test("usage panel does not display private phases to players or invent missing timings", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    const usage = {
+        round_number: 12, round: { attempts: 1 }, game: {},
+        round_by_kind: { summary_audit: { attempts: 1 } },
+    };
+    socket.receive("token_usage", usage);
+    assert.match(usageText(tab), /Latest reported round: 12/);
+    assert.doesNotMatch(usageText(tab), /Summary audit|Other round processing/);
+    tab.accept(socket, "Arxs", "private-token", true);
+    socket.receive("token_usage", usage);
+    assert.match(usageText(tab), /Summary audit\n1\nunknown\nunknown/);
+    assert.match(usageText(tab), /Other round processing: unknown/);
+    assert.match(usageText(tab), /Total round work: unknown/);
+    socket.receive("token_usage", { round_number: null, game: { total_tokens: 100 } });
+    assert.match(usageText(tab), /No action round reported/);
+    assert.match(usageText(tab), /Game tokens: 100/);
+    assert.doesNotMatch(usageText(tab), /Round tokens:|Summary audit|Total round work/);
+});
 
 test("secret drafts submit together and private replay has its own deduplication", async () => {
     const tab = await joined();
@@ -319,7 +431,10 @@ test("ordered replay renders missed outcomes and public dice once despite live d
 test("incoming chat preserves action focus and does not pull a reader to the bottom", async () => {
     const tab = await joined();
     let focused = 0;
-    tab.node("action-input").focus = () => { focused += 1; };
+    tab.node("action-input").focus = (options) => {
+        assert.equal(options.preventScroll, true);
+        focused += 1;
+    };
     tab.runtime.applyTurn(tab.sockets[0].url.split("/").at(-1), "Arxs");
     const chat = tab.node("chat-messages");
     chat.scrollHeight = 1000;

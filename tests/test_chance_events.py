@@ -849,3 +849,57 @@ def test_round_retries_reuse_events_and_only_private_archives_expose_them(
         await engine.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("first_draw", [19, 20])
+def test_console_omits_event_text_for_failed_rolls(tmp_path, monkeypatch, caplog, first_draw):
+    caplog.set_level("INFO", logger="logic.engine")
+
+    async def run():
+        engine, sender, resolver = await setup(tmp_path)
+        engine.private_guidance = RULE
+        checks = [event(occurrence="Host enters a tower"), event(occurrence="Player enters a barn")]
+        draws = iter([first_draw, 99])
+        received = []
+
+        async def plan(actions, current_state=""):
+            return DicePlan(
+                rolls={name: False for name in actions}, hidden_rolls=[], chance_events=checks
+            )
+
+        async def resolve(actions, dice_results=None, hidden_rolls=None, chance_events=None):
+            received.extend(chance_events)
+            return RoundResolution(
+                global_narrative="The party looks around.",
+                player_resolutions={name: "Looks around." for name in actions},
+            )
+
+        monkeypatch.setattr(resolver, "plan_dice", plan)
+        monkeypatch.setattr(resolver, "generate_resolution", resolve)
+        monkeypatch.setattr(dice.secrets, "randbelow", lambda upper: next(draws))
+        await submit_round(engine)
+        await engine.wait_for_inference()
+        assert engine.round_counter == 1
+        assert len(received) == 2 and received[1].roll == 100
+        assert not received[1].occurred
+        logs = [
+            record.getMessage()
+            for record in caplog.records
+            if "Private chance events" in record.getMessage()
+        ]
+        assert len(logs) == 1
+        logged_results = json.loads(logs[0].split("results=", 1)[1])
+        assert logged_results == [
+            (
+                received[0].model_dump()
+                if first_draw == 19
+                else {"chance_percent": 20, "roll": 21, "occurred": False}
+            ),
+            {"chance_percent": 20, "roll": 100, "occurred": False},
+        ]
+        archive = engine.transcript.path.read_text(encoding="utf-8")
+        assert "Player enters a barn" not in archive
+        assert ("Host enters a tower" in archive) == (first_draw == 19)
+        await engine.shutdown()
+
+    asyncio.run(run())

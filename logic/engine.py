@@ -40,6 +40,7 @@ class GameEngine(LobbyMixin):
 
     PAYLOAD_HANDLERS = {
         "chat": "_chat",
+        "typing": "_typing",
         "scenario_init": "_initialize_scenario",
         "start_game": "_start_game",
         "end_game": "_end_game",
@@ -54,6 +55,7 @@ class GameEngine(LobbyMixin):
         self.sender, self.resolver = sender, resolver
         self.state = GameState.AWAITING_HOST
         self.players: dict[str, Player] = {}
+        self.typing_last: dict[tuple[str, str], float] = {}
         self.join_order: list[str] = []
         self.turn_queue: deque[str] = deque()
         self.round_buffer: dict[str, str] = {}
@@ -517,7 +519,9 @@ class GameEngine(LobbyMixin):
 
     def _participants_locked(self) -> dict[str, Participant]:
         return {
-            item: Participant(p.name, p.departure_pending, p.return_pending, p.connection_version)
+            item: Participant(
+                p.name, p.departure_pending, p.return_pending, p.connection_version, p.is_host
+            )
             for item in self.join_order
             if (p := self.players[item]).is_connected or p.departure_pending or p.return_pending
         }
@@ -614,7 +618,7 @@ class GameEngine(LobbyMixin):
         if pending.dice is None:
             plan = await self.resolver.plan_dice(llm_actions, pending.previous_state)
             secret_rolls = plan.secret_rolls if isinstance(plan, SecretDicePlan) else {}
-            if set(secret_rolls) != set(llm_actions.secret_actions):
+            if set(secret_rolls) != set(llm_actions.secret_attempts):
                 raise LLMResolutionError("Invalid secret dice participants.")
             if set(plan.rolls) != set(llm_actions) or not set(plan.hidden_rolls) <= {
                 name for name, required in plan.rolls.items() if required
@@ -660,7 +664,20 @@ class GameEngine(LobbyMixin):
                 self.round_counter + 1,
                 epoch,
                 reused_dice,
-                json.dumps([result.model_dump() for result in pending.chance_events]),
+                json.dumps(
+                    [
+                        (
+                            result.model_dump()
+                            if result.occurred
+                            else {
+                                "chance_percent": result.event.chance_percent,
+                                "roll": result.roll,
+                                "occurred": False,
+                            }
+                        )
+                        for result in pending.chance_events
+                    ]
+                ),
             )
         prepared = await self.resolver.stage_resolution(
             llm_actions,
@@ -678,10 +695,7 @@ class GameEngine(LobbyMixin):
             raise LLMResolutionError("Invalid secret resolution recipients or empty outcome.")
         if (
             set(resolution.player_resolutions) != set(llm_actions)
-            or (
-                not resolution.global_narrative.strip()
-                and not isinstance(resolution, SecretRoundResolution)
-            )
+            or not resolution.global_narrative.strip()
             or any(not text.strip() for text in resolution.player_resolutions.values())
         ):
             raise LLMResolutionError("Invalid resolution participants or empty narrative.")

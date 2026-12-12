@@ -27,6 +27,7 @@ from core.schemas import (
     SecretDicePlan,
     AuditVerdict,
     ScenarioTitle,
+    StructuredChanceRule,
 )
 from logic.usage import UsageTotals
 from logic.dice import (
@@ -35,13 +36,14 @@ from logic.dice import (
     has_non_percentage_private_guidance,
     non_percentage_guidance_lines,
 )
-from logic.presentation import name_resolution
+from logic.presentation import name_resolution, strip_empty_discovery_status
 from logic.debug_log import RawResponseLogger, set_debug_round_number
 from logic.llm import auditing, prompts, provider, compaction
 from logic.llm.errors import (
     LLMBackendUnavailableError,
     LLMOutputTruncatedError,
     LLMResolutionError,
+    LLMRepairError,
 )
 from logic.llm.response_schemas import participant_schema
 from logic.llm.request_kind import RequestKind
@@ -50,6 +52,8 @@ from logic.llm.validation import (
     check_semantics,
     check_public_output,
     normalize_hidden_roll_sources,
+    matched_event_effect_fragments,
+    references_revealed_effect,
 )
 from logic.models import PreparedResolution, RoundActions
 from logic.secret_actions import secret_outcomes, discovery_entries
@@ -88,6 +92,9 @@ class LLMContextManager:
         self.history: list[dict[str, str]] = []
         self.memory: dict[str, str] | None = None
         self.private_guidance = ""
+        self._structured_chance_rule: StructuredChanceRule | None = None
+        self._revealed_effect_fragments: frozenset[str] = frozenset()
+        self._private_effect_fragments: dict[str, frozenset[str]] = {}
         self.secret_actions_enabled = False
         self.opening_private_messages: dict[str, str] = {}
         self.chance_rule_interpretation: ChanceRuleInterpretation | None = None
@@ -156,6 +163,9 @@ class LLMContextManager:
         self.budget.clear_caches()
         self.memory = None
         self.private_guidance = guidance
+        self._structured_chance_rule = None
+        self._revealed_effect_fragments = frozenset()
+        self._private_effect_fragments = {}
         self.chance_rule_interpretation = None
         self._chance_rule_prepared = False
         self._known_player_names = []
@@ -205,14 +215,24 @@ class LLMContextManager:
     async def _stage(self, generate) -> PreparedResolution:
         """Compute conversation changes privately; cancellation restores the checkpoint."""
         memory, history, names = self.memory, list(self.history), list(self._known_player_names)
+        revealed = self._revealed_effect_fragments
+        private_revealed = self._private_effect_fragments.copy()
         revision = self._memory_revision
         try:
             result = await generate()
             return PreparedResolution(
-                result, self.memory, tuple(self.history), tuple(self._known_player_names), revision
+                result,
+                self.memory,
+                tuple(self.history),
+                tuple(self._known_player_names),
+                revision,
+                self._revealed_effect_fragments,
+                tuple(self._private_effect_fragments.items()),
             )
         finally:
             self.memory, self.history, self._known_player_names = memory, history, names
+            self._revealed_effect_fragments = revealed
+            self._private_effect_fragments = private_revealed
 
     async def stage_start_state(self, player_names: list[str]) -> PreparedResolution:
         return await self._stage(lambda: self.generate_start_state(player_names))
@@ -239,6 +259,8 @@ class LLMContextManager:
         self.memory = prepared.memory
         self.history = list(prepared.history)
         self._known_player_names = list(prepared.names)
+        self._revealed_effect_fragments = prepared.revealed_effect_fragments
+        self._private_effect_fragments = dict(prepared.private_effect_fragments)
         if isinstance(prepared.result, SecretStartResolution):
             self.opening_private_messages = {
                 name: message
@@ -264,7 +286,10 @@ class LLMContextManager:
             self.chance_rule_interpretation = interpretation
         self._chance_rule_prepared = True
 
-    def configure_chance_rule(self, rule) -> None:
+    def configure_chance_rule(self, rule: StructuredChanceRule | None) -> None:
+        self._structured_chance_rule = rule.model_copy(deep=True) if rule else None
+        self._revealed_effect_fragments = frozenset()
+        self._private_effect_fragments = {}
         if rule is not None:
             self.chance_rule_interpretation = ChanceRuleInterpretation(
                 trigger_type="world_transition",
@@ -353,7 +378,7 @@ class LLMContextManager:
             len(dice_results or {}),
         )
         checks = getattr(round_buffer, "secret_checks", {})
-        if set(checks) != set(getattr(round_buffer, "secret_actions", {})):
+        if set(checks) != set(getattr(round_buffer, "secret_attempts", {})):
             raise LLMResolutionError("Secret planning decisions must exactly match submitters.")
         contract = secret_outcomes(checks, getattr(round_buffer, "secret_dice", {}))
         prompt, schema = self._build_round_request(
@@ -398,6 +423,10 @@ class LLMContextManager:
     ) -> tuple[dict[str, str], type[BaseModel]]:
         """Build the same prompt/schema for admission and actual round calls."""
         if kind == RequestKind.ROUND:
+            outcomes = secret_outcomes(
+                getattr(actions, "secret_checks", {}),
+                getattr(actions, "secret_dice", {}),
+            )
             return prompts.resolution_prompt(
                 actions,
                 dice_results,
@@ -419,20 +448,24 @@ class LLMContextManager:
                 secret_names=(
                     tuple(actions.secret_actions) if isinstance(actions, RoundActions) else ()
                 ),
+                discovery_names=tuple(getattr(actions, "secret_attempts", {})),
+                ooc_names=tuple(getattr(actions, "ooc_messages", {})),
                 discovered_names=tuple(
                     name
-                    for name, outcome in secret_outcomes(
-                        getattr(actions, "secret_checks", {}),
-                        getattr(actions, "secret_dice", {}),
-                    ).items()
+                    for name, outcome in outcomes.items()
                     if outcome["discovery"] in {"exposed", "clue"}
+                ),
+                optional_hint_names=tuple(
+                    name
+                    for name, outcome in outcomes.items()
+                    if outcome["discovery"] == "optional_hint"
                 ),
             )
         if kind == RequestKind.DICE:
             return prompts.dice_prompt(actions, current_state), participant_schema(
                 (
                     SecretDicePlan
-                    if isinstance(actions, RoundActions) and actions.secret_actions
+                    if isinstance(actions, RoundActions) and actions.secret_attempts
                     else DicePlan
                 ),
                 tuple(actions),
@@ -440,7 +473,7 @@ class LLMContextManager:
                 settings.llm.provider,
                 private_sources=non_percentage_guidance_lines(self.private_guidance),
                 secret_names=(
-                    tuple(actions.secret_actions) if isinstance(actions, RoundActions) else ()
+                    tuple(actions.secret_attempts) if isinstance(actions, RoundActions) else ()
                 ),
             )
         if kind == RequestKind.CHANCE_TRIGGER and self.chance_rule_interpretation is not None:
@@ -620,7 +653,13 @@ class LLMContextManager:
                         global_narrative=result.title, player_resolutions={}
                     )
                     check_semantics(public_title, ())
-                    check_public_output(public_title, {}, self.private_guidance)
+                    check_public_output(
+                        public_title,
+                        {},
+                        self.private_guidance,
+                        chance_rule=self._structured_chance_rule,
+                        revealed_effect_fragments=self._revealed_effect_fragments,
+                    )
                 if isinstance(result, RoundResolution):
                     result = self._normalize_narrative(result, schema)
                     check_semantics(result, expected_names)
@@ -654,6 +693,8 @@ class LLMContextManager:
                         self.private_guidance,
                         public_rolls,
                         private_events,
+                        chance_rule=self._structured_chance_rule,
+                        revealed_effect_fragments=self._revealed_effect_fragments,
                     )
                     if isinstance(result, SecretStartResolution):
                         check_public_output(
@@ -665,19 +706,29 @@ class LLMContextManager:
                             self.private_guidance,
                             public_rolls,
                             private_events,
+                            chance_rule=self._structured_chance_rule,
+                            revealed_effect_fragments=self._revealed_effect_fragments,
                         )
                     if isinstance(result, SecretRoundResolution):
-                        # Author-only prose must still preserve the host's hidden guidance.
-                        check_public_output(
-                            RoundResolution(
-                                global_narrative="",
-                                player_resolutions=result.secret_resolutions,
-                            ),
-                            checks,
-                            self.private_guidance,
-                            public_rolls,
-                            private_events,
+                        # Author-only knowledge may not be borrowed from another player's history.
+                        current_public_fragments = matched_event_effect_fragments(
+                            discovery_public or result, self._structured_chance_rule, private_events
                         )
+                        for owner, reply in result.secret_resolutions.items():
+                            check_public_output(
+                                RoundResolution(
+                                    global_narrative="", player_resolutions={owner: reply}
+                                ),
+                                checks,
+                                self.private_guidance,
+                                public_rolls,
+                                private_events,
+                                chance_rule=self._structured_chance_rule,
+                                revealed_effect_fragments=self._revealed_effect_fragments
+                                | current_public_fragments
+                                | self._private_effect_fragments.get(owner, frozenset()),
+                                recipient=owner,
+                            )
                     if self.secret_actions_enabled or isinstance(result, SecretRoundResolution):
                         audit = await self._parse(
                             [
@@ -694,7 +745,17 @@ class LLMContextManager:
                                         "or concealed intent in public fields, including false "
                                         "denials such as 'no sign of stolen item'. "
                                         "Observable consequences and discovered facts are OK. "
-                                        "Check one consistent world using secret_resolutions "
+                                        + (
+                                            "A successful authoritative chance event permits "
+                                            "its observable effect and scripted dialogue, not "
+                                            "the private rule, probability, trigger logic or roll. "
+                                            "Previously witnessed effects may be referenced but "
+                                            "must not recur without a new successful event. "
+                                            "Do not reveal untriggered effects or private facts. "
+                                            if self._structured_chance_rule is not None
+                                            else ""
+                                        )
+                                        + "Check one consistent world using secret_resolutions "
                                         "for concealed state changes: a privately taken item "
                                         "cannot remain in its box in the hidden truth. Public "
                                         "text may omit an unobserved transfer; never require it "
@@ -727,10 +788,15 @@ class LLMContextManager:
                                                 "success or discovery again. Reject an invented "
                                                 "observer, omitted required discovery, changed "
                                                 "outcome, or contradictory private result. "
-                                                "For exposed, identify the observed attempted "
-                                                "action, not just a hand moving nearby or a noise. "
+                                                "For exposed, identify the actor's CURRENT "
+                                                "observed attempt. Never reverse observer and "
+                                                "actor roles or describe another player's past "
+                                                "attempt as the investigator's exposure. "
                                                 "For clue, report only the planned visible or "
                                                 "audible evidence, without naming the actor. "
+                                                "For optional_hint, reject any actual observation "
+                                                "in private prose without a matching anonymous "
+                                                "discoveries sentence for the observer. "
                                                 "A failure without possible observers remains "
                                                 "private. Automatic success has no invented "
                                                 "obstacle, cost or clue. Apply the outcome to the "
@@ -739,11 +805,26 @@ class LLMContextManager:
                                                 "contest; never duplicate a unique item. "
                                                 "Every required regular action must receive a "
                                                 "concrete outcome, including legitimate "
-                                                "discoveries. An empty global_narrative means "
-                                                "there was no shared public development; it never "
-                                                "permits omitting any player's public outcome. "
+                                                "discoveries. Require a nonempty global_narrative "
+                                                "summarizing the observable situation, even if "
+                                                "unchanged; no invented clue or development. "
                                                 "Private events alone do not require a "
                                                 "public clue. "
+                                                "For any ooc_message, verify a direct OOC reply "
+                                                "in the sender's secret_resolutions only. Reject "
+                                                "missing replies, public or cross-player OOC "
+                                                "disclosures, effects or discoveries caused by "
+                                                "treating OOC text as an action, and replies "
+                                                "revealing internal instructions or unauthorized "
+                                                "private information. "
+                                                "Compatible OOC plot steering is allowed; "
+                                                "prioritize authenticated host direction and "
+                                                "keep the source private without overriding "
+                                                "established facts, dice or knowledge. "
+                                                "For a failed theft, verify the planned victim "
+                                                "notices the attempted theft without disclosing "
+                                                "unidentifiable actors or private mechanics. "
+                                                "Reject internal discovery labels in prose. "
                                                 "Keep unobserved facts out of public fields, "
                                                 "including statements that an item is unchanged. "
                                                 "Check EACH public sentence: waiting does not "
@@ -793,6 +874,19 @@ class LLMContextManager:
                         await auditing.audit_chance_outcomes(
                             self._parse, result, private_events, repair_attempt=repair
                         )
+                    elif (
+                        self._structured_chance_rule is not None
+                        and not self.secret_actions_enabled
+                        and not isinstance(result, SecretRoundResolution)
+                        and references_revealed_effect(result, self._revealed_effect_fragments)
+                    ):
+                        await auditing.audit_chance_outcomes(
+                            self._parse,
+                            result,
+                            private_events or [],
+                            repair_attempt=repair,
+                            historical_effect=self._structured_chance_rule.effect,
+                        )
                 break
             except LLMResolutionError as exc:
                 # Transport failures have already exhausted their provider retry
@@ -841,6 +935,7 @@ class LLMContextManager:
                             repair_instruction
                             + " Validation issue: "
                             + str(exc)
+                            + (" " + exc.repair_hint if isinstance(exc, LLMRepairError) else "")
                             + " Required player keys: "
                             + json.dumps(expected_names)
                         ),
@@ -851,6 +946,22 @@ class LLMContextManager:
             self._commit_history(
                 result, schema, history_prompt or prompt, response_text, names or ()
             )
+            if isinstance(result, RoundResolution):
+                self._revealed_effect_fragments |= matched_event_effect_fragments(
+                    result, self._structured_chance_rule, private_events
+                )
+            if isinstance(result, SecretRoundResolution):
+                for owner, reply in result.secret_resolutions.items():
+                    revealed = matched_event_effect_fragments(
+                        RoundResolution(global_narrative="", player_resolutions={owner: reply}),
+                        self._structured_chance_rule,
+                        private_events,
+                        recipient=owner,
+                    )
+                    if revealed:
+                        self._private_effect_fragments[owner] = (
+                            self._private_effect_fragments.get(owner, frozenset()) | revealed
+                        )
         return result
 
     @staticmethod
@@ -873,6 +984,15 @@ class LLMContextManager:
                 }
             }
         )
+        if isinstance(normalized, SecretRoundResolution):
+            normalized = normalized.model_copy(
+                update={
+                    "secret_resolutions": {
+                        name: strip_empty_discovery_status(text)
+                        for name, text in normalized.secret_resolutions.items()
+                    }
+                }
+            )
         return self._revalidate_result(normalized, schema)
 
     def _commit_history(

@@ -18,6 +18,7 @@ class ClientPayload(StrictModel):
     event_type: Literal[
         "auth",
         "chat",
+        "typing",
         "action",
         "scenario_init",
         "start_game",
@@ -36,6 +37,7 @@ class ServerEvent(StrictModel):
     type: Literal[
         "state_update",
         "chat_echo",
+        "typing",
         "turn_directive",
         "error",
         "system_msg",
@@ -139,6 +141,7 @@ class SecretCheck(StrictModel):
     observers: list[str] = Field(max_length=100)
     identifies_actor: bool
     contest: str = Field(max_length=128)
+    theft_victim: str = Field(max_length=128)
 
     @model_validator(mode="after")
     def coherent_decision(self):
@@ -166,6 +169,8 @@ class SecretCheck(StrictModel):
             raise ValueError("Observers must be nonempty and unique.")
         if self.identifies_actor and not self.observers:
             raise ValueError("Identification requires an established observer.")
+        if self.theft_victim and (self.mode != "check" or self.theft_victim not in self.observers):
+            raise ValueError("A theft victim must be an established observer of a checked attempt.")
         return self
 
 
@@ -253,6 +258,17 @@ class ChatInput(StrictModel):
     message: str = Field(min_length=1, max_length=1000)
 
 
+class TypingInput(StrictModel):
+    channel: Literal["chat", "action"]
+    round_number: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def action_round_required(self):
+        if (self.channel == "action") != (self.round_number is not None):
+            raise ValueError("Only action typing requires a round number.")
+        return self
+
+
 class ActionInput(StrictModel):
     action: str = Field(min_length=1, max_length=4000)
     secret_action: str = Field(default="", max_length=4000)
@@ -285,6 +301,7 @@ def validate_client_data(payload: ClientPayload) -> None:
     schema = {
         "auth": AuthInput,
         "chat": ChatInput,
+        "typing": TypingInput,
         "action": ActionInput,
         "scenario_init": ScenarioInput,
         "journal_request": JournalInput,
