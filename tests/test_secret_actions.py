@@ -286,7 +286,10 @@ def test_no_secret_submission_requires_empty_private_output():
     )
 
 
-def test_secret_dice_schema_and_manager_preserve_separate_checks():
+def test_secret_dice_schema_and_manager_preserve_separate_checks(monkeypatch):
+    # Reserve the entire planning/audit pipeline rather than only its first request.
+    monkeypatch.setattr(settings.llm, "context_window_size", 16_384)
+
     async def run():
         plan = SecretDicePlan(
             rolls={"Alice": True}, hidden_rolls=[], secret_checks={"Alice": secret_check(True)}

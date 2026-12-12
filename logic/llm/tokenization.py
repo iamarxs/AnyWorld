@@ -14,12 +14,18 @@ import tiktoken
 from pydantic import BaseModel
 
 from core.config import settings
+from core.schemas import SecretCheck, SecretDicePlan
 from .response_schemas import schema_text
 
 # Both providers count hidden reasoning within the completion cap.
 _THINKING_OUTPUT_BUDGETS = {"none": 0, "low": 2_048, "medium": 4_096, "high": 8_192}
 _LOCAL_ONLY = ContextVar("local_token_estimates", default=False)
 _CHANCE_OUTPUT_CAP = ContextVar("chance_output_cap", default=0)
+_SECRET_DICE_OUTPUT_CAP = ContextVar("secret_dice_output_cap", default=0)
+# In addition to the compact JSON envelope, allow each check concise factual
+# obstacle/cost clauses, observer names, a contest identifier and victim name.
+# This is a planning estimate, not a bound on every schema-valid string.
+_SECRET_CHECK_PROSE_TOKENS = 256
 _NO_THINKING_KINDS = frozenset(
     {
         "title",
@@ -72,18 +78,60 @@ class TokenBudget:
         finally:
             _LOCAL_ONLY.reset(token)
 
-    def output_limit(self, kind: str) -> int:
-        """Return the configured output token cap for a request kind."""
+    def configured_output_limit(self, kind: str) -> int:
+        """Return the baseline output allowance before participant scaling."""
         if kind == "title":
             return min(128, settings.llm.initial_output_tokens)
-        if kind == "chance_trigger":
-            return max(settings.llm.dice_output_tokens, _CHANCE_OUTPUT_CAP.get())
         cap_kind = (
             "summary"
             if kind in {"summary_audit", "event_audit", "dice_audit"}
             else ("dice" if kind in {"chance_rule", "chance_trigger"} else kind)
         )
         return getattr(settings.llm, f"{cap_kind}_output_tokens")
+
+    def output_limit(self, kind: str) -> int:
+        """Return the effective visible completion cap for this task's request."""
+        baseline = self.configured_output_limit(kind)
+        if kind == "chance_trigger":
+            return max(baseline, _CHANCE_OUTPUT_CAP.get())
+        if kind == "dice":
+            return max(baseline, _SECRET_DICE_OUTPUT_CAP.get())
+        return baseline
+
+    @contextmanager
+    def dice_participants(self, names, secret_names):
+        """Reserve the actual secret-plan shape once, consistently across retries."""
+        secret_names = tuple(secret_names)
+        cap = 0
+        if secret_names:
+            names = tuple(names)
+            blank_check = SecretCheck(
+                mode="automatic_success",
+                obstacle="",
+                failure_cost="",
+                observers=[],
+                identifies_actor=False,
+                contest="",
+                theft_victim="",
+            )
+            plan = SecretDicePlan(
+                rolls=dict.fromkeys(names, True),
+                hidden_rolls=list(names),
+                hidden_roll_sources=dict.fromkeys(names, ""),
+                chance_events=[],
+                secret_checks=dict.fromkeys(secret_names, blank_check),
+            )
+            # Count compact JSON framing conservatively and independently of async
+            # tokenizer discovery, so admission and inference reserve the same cap.
+            envelope = json.dumps(plan.model_dump(), ensure_ascii=True, separators=(",", ":"))
+            cap = (
+                len(envelope.encode("utf-8")) + len(secret_names) * _SECRET_CHECK_PROSE_TOKENS + 64
+            )
+        token = _SECRET_DICE_OUTPUT_CAP.set(cap)
+        try:
+            yield
+        finally:
+            _SECRET_DICE_OUTPUT_CAP.reset(token)
 
     @contextmanager
     def chance_participants(self, names):

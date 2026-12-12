@@ -5,22 +5,26 @@ from openai import OpenAIError
 from time import perf_counter
 from pydantic import BaseModel
 from core.config import settings
-from core.schemas import ContextSummary, SummaryAudit
+from core.schemas import ContextSummary, SummaryAudit, SecretAdjudication
 from . import auditing, prompts
-from .errors import LLMResolutionError, SummaryRejectedError
+from .errors import LLMResolutionError, LLMOutputTruncatedError, SummaryRejectedError
 from .response_schemas import participant_schema
 from .validation import check_semantics
 
 logger = logging.getLogger("logic.llm_manager")
 
 
-async def compact(self, prompt: dict[str, str], schema: type[BaseModel], kind: str) -> None:
+async def compact(
+    self, prompt: dict[str, str], schema: type[BaseModel], kind: str, *, measure=None
+) -> None:
     """Merge old pairs into durable memory transactionally; never FIFO-forget."""
     original_memory, original_history = self.memory, self.history
     started = perf_counter()
     passes = 0
     compacted = False
     original_fits = False
+    measure = measure or self.budget.input_tokens
+    adjudication = issubclass(schema, SecretAdjudication)
     summary_schema = (
         participant_schema(
             ContextSummary, tuple(self._known_player_names), provider=settings.llm.provider
@@ -30,8 +34,12 @@ async def compact(self, prompt: dict[str, str], schema: type[BaseModel], kind: s
     )
     try:
         while True:
-            messages = [*self._fixed_messages(kind), *self.history, prompt]
-            count = await self.budget.input_tokens(messages, schema, kind)
+            messages = [
+                *self._fixed_messages(kind, adjudication=adjudication),
+                *self.history,
+                prompt,
+            ]
+            count = await measure(messages, schema, kind)
             fits = self.budget.fits(count, kind)
             if passes == 0:
                 original_fits = fits
@@ -45,7 +53,7 @@ async def compact(self, prompt: dict[str, str], schema: type[BaseModel], kind: s
                 if compacted:
                     logger.info(
                         "Context compaction complete kind=%s passes=%d messages=%d->%d "
-                        "input_tokens=%d counting_method=%s elapsed_seconds=%.3f",
+                        "budgeted_input_equivalent=%d counting_method=%s elapsed_seconds=%.3f",
                         kind,
                         passes,
                         len(original_history),
@@ -56,7 +64,18 @@ async def compact(self, prompt: dict[str, str], schema: type[BaseModel], kind: s
                     )
                 return
             if not self.history:
-                raise LLMResolutionError("Durable memory and current input do not fit.")
+                logger.warning(
+                    "Context budget exhausted kind=%s required_estimate=%d window=%d",
+                    kind,
+                    count
+                    + self.budget.request_output_limit(kind)
+                    + settings.llm.token_safety_margin,
+                    self.context_window_size,
+                )
+                raise LLMResolutionError(
+                    "Durable memory and current input do not fit the request "
+                    "and mandatory audit context budget."
+                )
             # Largest prefix that fits the summary request; retained memory is
             # included exactly once so later summaries replace obsolete facts.
             selected = 0
@@ -112,7 +131,8 @@ async def compact(self, prompt: dict[str, str], schema: type[BaseModel], kind: s
             passes += 1
             logger.info(
                 "Context compaction started kind=%s pass=%d reason=%s "
-                "selected_messages=%d input_tokens=%d context_window=%d counting_method=%s",
+                "selected_messages=%d budgeted_input_equivalent=%d context_window=%d "
+                "counting_method=%s",
                 kind,
                 passes,
                 "history_limit" if checkpoint_due and fits else "token_budget",
@@ -129,7 +149,9 @@ async def compact(self, prompt: dict[str, str], schema: type[BaseModel], kind: s
                 if fits:
                     logger.info("Context compaction deferred kind=%s reason=optional_failure", kind)
                     return
-                if isinstance(exc.__cause__, (OpenAIError, TimeoutError)):
+                if isinstance(exc.__cause__, (OpenAIError, TimeoutError)) and not isinstance(
+                    exc, LLMOutputTruncatedError
+                ):
                     raise
                 smaller = 2 * (selected // 4)
                 if smaller < 2:
@@ -146,10 +168,10 @@ async def compact(self, prompt: dict[str, str], schema: type[BaseModel], kind: s
             before = self.budget.context_size(
                 [*([self.memory] if self.memory else []), *self.history[:selected]]
             )
-            prefix = self._fixed_messages(kind)
+            prefix = self._fixed_messages(kind, adjudication=adjudication)
             if self.memory is not None:
                 prefix = prefix[:-1]
-            candidate_count = await self.budget.input_tokens(
+            candidate_count = await measure(
                 [*prefix, memory, *self.history[selected:], prompt], schema, kind
             )
             if candidate_count >= count:
@@ -222,7 +244,9 @@ async def _checkpoint(self, messages, schema, selected, kind, passes, *, repair=
             # The caller measures the complete upcoming request again before inference.
             return memory
         except LLMResolutionError as exc:
-            if isinstance(exc.__cause__, (OpenAIError, TimeoutError)):
+            if isinstance(exc.__cause__, (OpenAIError, TimeoutError)) and not isinstance(
+                exc, LLMOutputTruncatedError
+            ):
                 raise
             if attempt or not repair:
                 raise

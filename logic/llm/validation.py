@@ -33,6 +33,13 @@ def _matches(normalized: str, fragment: str) -> bool:
     return bool(re.search(r"(?<!\w)" + re.escape(fragment) + r"(?!\w)", normalized))
 
 
+def _matches_literal(normalized: str, value: str) -> bool:
+    """Apply the same literal match to public text and recipient knowledge."""
+    if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", value):
+        return value.casefold() in normalized
+    return _matches(normalized, value.casefold())
+
+
 def _fragments(text: str) -> set[str]:
     return {_normalize(part) for part in re.split(r"[.!?\n]+", text) if len(part.strip()) >= 4}
 
@@ -55,7 +62,7 @@ def chance_effect_authorized(
     recipient: str | None = None,
 ) -> bool:
     """Only this configured rule's authoritative successful occurrence licenses its effect."""
-    target = f"{' '.join(recipient.split())} matched the normalized trigger" if recipient else None
+    target = f"{recipient} matched the normalized trigger" if recipient else None
     return rule is not None and any(
         event.occurred
         and event.event.source_rule.strip() == structured_rule_text(rule).strip()
@@ -166,6 +173,8 @@ def check_public_output(
     chance_rule: StructuredChanceRule | None = None,
     revealed_effect_fragments: frozenset[str] = frozenset(),
     recipient: str | None = None,
+    opening_assignment: bool = False,
+    authorized_private_message: str = "",
 ) -> None:
     """Reject direct guidance echoes and explicit hidden dice disclosures.
 
@@ -192,30 +201,39 @@ def check_public_output(
                 # A condition can itself describe a public action. Protect its rule label,
                 # not isolated sentences that legitimately occur in-world.
                 mechanics_fragments.add(_normalize(f"{label}: {value}"))
-    secret_source = guidance
-    if chance_rule is not None and not secret_source.endswith(serialized):
-        secret_source += "\n" + serialized
-    secret_literals = re.findall(
+    literal_pattern = re.compile(
         r"(?:password|passphrase|secret(?:\s+(?:code|word))?|pin|token|salainen\s+tunnus|"
         r"秘密の合言葉|秘密口令)\s*(?:is|=|:|on|は|是)\s*[\"']?([^\s\"'.,;!?]+)",
-        secret_source,
         re.IGNORECASE,
     )
-    for value in secret_literals:
-        if re.search(
-            (
-                re.escape(value.casefold())
-                if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", value)
-                else r"(?<!\w)" + re.escape(value.casefold()) + r"(?!\w)"
-            ),
-            normalized,
+    freeform_literals = set(literal_pattern.findall(protected_guidance))
+    chance_literals = set(literal_pattern.findall(serialized)) if chance_rule else set()
+    known = _normalize(authorized_private_message)
+    for value in sorted(freeform_literals | chance_literals):
+        # Opening assignments are authorized by the mandatory joint audit, not
+        # by the public literal denylist. Later replies may repeat only facts
+        # already delivered to this recipient. Chance mechanics remain protected.
+        if (
+            recipient is not None
+            and value not in chance_literals
+            and (opening_assignment or _matches_literal(known, value))
         ):
+            continue
+        if _matches_literal(normalized, value):
             raise _disclosure(
                 "Model output disclosed a named private secret; no result committed.",
                 "named private literal",
                 value,
             )
     for fragment in sorted(_fragments(protected_guidance) | mechanics_fragments):
+        if (
+            recipient is not None
+            and fragment not in mechanics_fragments
+            and (opening_assignment or _matches(known, fragment))
+        ):
+            # Freeform guidance can itself be the exact authorized fact. The
+            # opening audit distinguishes assignments from raw GM instructions.
+            continue
         if _matches(normalized, fragment):
             raise _disclosure(
                 "Model output disclosed private guidance; no result committed.",

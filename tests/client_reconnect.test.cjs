@@ -407,6 +407,40 @@ test("draft survives a lost acknowledgment and only its scoped ID clears it", as
     assert.equal(tab.node("action-input").value, "");
 });
 
+test("scoped action rejection reenables the paired drafts without losing their submission ID", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    socket.receive("auth_ok", { name: "Arxs", reconnect_token: "private-token", state: "ACTIVE_TURN",
+        session_id: "session-a", round_number: 1, active_player_id: socket.url.split("/").at(-1),
+        secret_actions_enabled: true, player_order: [], players: [] });
+    const action = tab.node("action-input");
+    const secret = tab.node("secret-action-input");
+    action.value = "Wait at the gate";
+    secret.value = "Pocket the key";
+    tab.node("input-pane").listeners.submit({ preventDefault() {} });
+    const sent = socket.sent.at(-1).data;
+    const rejection = { code: "action_rejected", msg: "Message rate exceeded; please wait.",
+        action_id: sent.action_id, session_id: sent.session_id, round_number: sent.round_number,
+        can_resubmit: true };
+    assert.equal(action.disabled, true);
+    socket.receive("error", { ...rejection, action_id: "other" });
+    socket.receive("error", { ...rejection, round_number: 2 });
+    socket.receive("error", { ...rejection, can_resubmit: false });
+    assert.equal(action.disabled, true);
+    socket.receive("error", rejection);
+    assert.equal(action.disabled, false);
+    assert.equal(secret.disabled, false);
+    assert.equal(action.value, sent.action);
+    assert.equal(secret.value, sent.secret_action);
+    tab.node("input-pane").listeners.submit({ preventDefault() {} });
+    assert.equal(socket.sent.at(-1).data.action_id, sent.action_id);
+    socket.receive("action_accepted", sent);
+    socket.receive("error", rejection);
+    assert.equal(action.disabled, true);
+    assert.equal(action.value, "");
+    assert.equal(secret.value, "");
+});
+
 test("ordered replay renders missed outcomes and public dice once despite live duplicates", async () => {
     const tab = await joined();
     const shown = [];

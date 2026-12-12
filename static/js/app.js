@@ -222,6 +222,14 @@ function handleMessage(message, replayed = false) {
         elements.scenarioForm.querySelector('button[type="submit"]').disabled = false;
     } else if (type === "error") {
         if (handleJournalError(payload)) return;
+        const pending = clientSession.pendingAction;
+        if (payload.code === "action_rejected" && payload.can_resubmit === true &&
+            pending && pending.action_id === payload.action_id &&
+            pending.session_id === payload.session_id && pending.round_number === payload.round_number &&
+            clientSession.roundNumber === payload.round_number) {
+            // Keep both drafts and the original submission ID for an explicit retry.
+            applyTurn(clientSession.clientId);
+        }
         const message = (payload.msg || "Unknown server error.") +
             (clientSession.isHost && payload.diagnosis ? "\n" + payload.diagnosis : "");
         if (clientSession.scenarioSubmitting) {

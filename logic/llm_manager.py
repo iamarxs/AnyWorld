@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from time import perf_counter
+from functools import partial
 from typing import Any
 
 from openai import (
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 from core.config import settings
 from core.schemas import (
     ChanceEventResult,
+    ChanceEvent,
     ChanceRuleDecision,
     ChanceRuleInterpretation,
     ChanceTriggerPlan,
@@ -49,6 +51,7 @@ from logic.llm.errors import (
 from logic.llm.response_schemas import participant_schema
 from logic.llm.request_kind import RequestKind
 from logic.llm.tokenization import TokenBudget
+from logic.llm.pipeline_budget import AuditReserve, measure_pipeline
 from logic.llm.validation import (
     check_semantics,
     check_public_output,
@@ -362,15 +365,18 @@ class LLMContextManager:
         await self.prepare_chance_rule()
         chance_decision = await self._plan_chance_triggers(round_buffer, current_state)
         prompt, schema = self._build_round_request(RequestKind.DICE, round_buffer, current_state)
-        return await self._request(
-            prompt,
-            schema,
-            remember=False,
-            kind="dice",
-            expected_names=tuple(round_buffer),
-            planning_input={"actions": round_buffer, "current_state": current_state},
-            chance_decision=chance_decision,
-        )
+        with self.budget.dice_participants(
+            round_buffer, getattr(round_buffer, "secret_attempts", ())
+        ):
+            return await self._request(
+                prompt,
+                schema,
+                remember=False,
+                kind="dice",
+                expected_names=tuple(round_buffer),
+                planning_input={"actions": round_buffer, "current_state": current_state},
+                chance_decision=chance_decision,
+            )
 
     async def generate_resolution(
         self,
@@ -551,13 +557,43 @@ class LLMContextManager:
         kinds = [RequestKind.ROUND, RequestKind.DICE]
         if self.chance_rule_interpretation is not None:
             kinds.insert(1, RequestKind.CHANCE_TRIGGER)
+        forecast_events = []
+        if self._structured_chance_rule is not None:
+            rule = self._structured_chance_rule
+            forecast_events = chance_events_from_decision(
+                ChanceRuleDecision(
+                    trigger=rule.cadence,
+                    occurrences=["shared"] if rule.scope == "shared" else list(actions),
+                ),
+                self.private_guidance,
+                self.chance_rule_interpretation,
+                tuple(actions),
+            )
+        forecast_results = [
+            ChanceEventResult(event=event, roll=1, occurred=event.chance_percent > 0)
+            for event in forecast_events
+        ]
         for kind in kinds:
-            prompt, schema = self._build_round_request(kind, actions, current_state)
+            prompt, schema = self._build_round_request(
+                kind, actions, current_state, chance_events=forecast_results
+            )
             prompt = prompts.prepare_request_prompt(
                 prompt, issubclass(schema, RoundResolution), self.private_guidance
             )
-            with self.budget.chance_participants(actions):
-                count = await self.budget.input_tokens(
+            with (
+                self.budget.chance_participants(actions),
+                self.budget.dice_participants(actions, getattr(actions, "secret_attempts", ())),
+            ):
+                audits = self._audit_reserves(
+                    schema,
+                    kind,
+                    planning_input={"actions": actions, "current_state": current_state},
+                    expected_names=tuple(actions),
+                    planned_events=forecast_events,
+                    private_events=forecast_results,
+                )
+                count = await measure_pipeline(
+                    self.budget,
                     [
                         *self._fixed_messages(
                             kind, adjudication=issubclass(schema, SecretAdjudication)
@@ -566,12 +602,120 @@ class LLMContextManager:
                     ],
                     schema,
                     kind,
+                    audits,
                 )
                 if not self.budget.fits(count, kind):
                     raise LLMResolutionError(
-                        "Scenario, durable memory and combined actions exceed the context budget. "
+                        "Scenario, durable memory and combined actions exceed the context budget "
+                        "for generation and required audits. "
                         "Shorten the action or use a larger backend context."
                     )
+
+    def _narrative_audit(self, schema, secret_contract=None) -> str | None:
+        if issubclass(schema, RoundResolution) and (
+            self.secret_actions_enabled or issubclass(schema, SecretRoundResolution)
+        ):
+            return prompts.secret_narrative_audit_instruction(
+                opening=issubclass(schema, SecretStartResolution),
+                has_chance_rule=self._structured_chance_rule is not None,
+                secret_contract=secret_contract,
+            )
+        return None
+
+    def _audit_reserves(
+        self,
+        schema: type[BaseModel],
+        kind: str,
+        *,
+        planning_input=None,
+        expected_names=None,
+        planned_events: list[ChanceEvent] | None = None,
+        private_events: list[ChanceEventResult] | None = None,
+        narrative_audit: str | None = None,
+    ) -> tuple[AuditReserve, ...]:
+        """Describe each possible mandatory follow-up using its actual prompt builder."""
+        audits = []
+        if kind == RequestKind.DICE:
+            sources = non_percentage_guidance_lines(self.private_guidance)
+            if sources and expected_names:
+                # All pairs share the same framing/input. Reserve the largest source
+                # and name by local size; each actual focused audit is measured again.
+                def json_size(value):
+                    return self.budget.count_tokens(json.dumps(value, ensure_ascii=False))
+
+                name = max(expected_names, key=json_size)
+                source = max(sources, key=json_size)
+                audits.append(
+                    AuditReserve(
+                        "dice_audit",
+                        prompts.classify_audit_prompt(name, source, planning_input or {}),
+                    )
+                )
+            if issubclass(schema, SecretDicePlan):
+                audits.append(
+                    AuditReserve(
+                        "dice_audit",
+                        [
+                            {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "chance_events": [
+                                            event.model_dump() for event in planned_events or []
+                                        ]
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                            {"role": "user", "content": prompts.SECRET_PLAN_AUDIT},
+                        ],
+                        include_primary=True,
+                        include_candidate=True,
+                    )
+                )
+        if not issubclass(schema, RoundResolution):
+            return tuple(audits)
+        narrative_audit = narrative_audit or self._narrative_audit(schema)
+        if narrative_audit is not None:
+            audit_messages = [
+                {"role": "assistant", "content": "{}"},
+                {"role": "user", "content": narrative_audit},
+            ]
+            if settings.llm.max_retries > 0:
+                # An inconclusive verdict is canonicalized to this exact record
+                # before rechecking, rather than retaining arbitrary filler text.
+                audit_messages.extend(
+                    [
+                        {
+                            "role": "assistant",
+                            "content": AuditVerdict(
+                                preserved=False, corrections=[]
+                            ).model_dump_json(),
+                        },
+                        {"role": "user", "content": prompts.AUDIT_RECHECK_INSTRUCTION},
+                    ]
+                )
+            audits.append(AuditReserve("event_audit", audit_messages, True, True))
+        historical_effect = (
+            self._structured_chance_rule.effect
+            if self._structured_chance_rule is not None
+            and narrative_audit is None
+            and self._revealed_effect_fragments
+            else None
+        )
+        if any(event.occurred for event in private_events or []) or historical_effect is not None:
+            audits.append(
+                AuditReserve(
+                    "event_audit",
+                    prompts.chance_outcomes_audit_prompt(
+                        RoundResolution(global_narrative="", player_resolutions={}),
+                        private_events or [],
+                        historical_effect=historical_effect,
+                    ),
+                    include_candidate=True,
+                )
+            )
+        return tuple(audits)
 
     async def _request(
         self,
@@ -603,14 +747,64 @@ class LLMContextManager:
             prompt, issubclass(schema, RoundResolution), self._guidance_for_kind(kind)
         )
         await self.budget.discover_context_window()
+        planned_events = []
+        if issubclass(schema, DicePlan):
+            try:
+                planned_events = chance_events_from_decision(
+                    chance_decision,
+                    self.private_guidance,
+                    self.chance_rule_interpretation,
+                    expected_names,
+                )
+            except ValueError as exc:
+                raise LLMResolutionError(str(exc)) from exc
+        narrative_audit = self._narrative_audit(schema, secret_contract)
+        audits = self._audit_reserves(
+            schema,
+            kind,
+            planning_input=planning_input,
+            expected_names=expected_names,
+            planned_events=planned_events,
+            private_events=private_events,
+            narrative_audit=narrative_audit,
+        )
+        measure = partial(measure_pipeline, self.budget, audits=audits)
         if include_history:
-            await self._compact_if_needed(prompt, schema, kind)
+            if audits:
+                await self._compact_if_needed(prompt, schema, kind, measure)
+            else:
+                await self._compact_if_needed(prompt, schema, kind)
         messages = [
             *self._fixed_messages(kind, adjudication=issubclass(schema, SecretAdjudication)),
             *(self.history if include_history else []),
             prompt,
         ]
+        base_length = len(messages)
         for repair in range(settings.llm.max_retries + 1):
+            if audits and not self.budget.fits(await measure(messages, schema, kind), kind):
+                if repair and include_history and self.history:
+                    # Keep the actual repair messages and reserve their downstream
+                    # audits while compacting older committed history, not the candidate.
+                    repair_tail = messages[base_length:]
+
+                    async def measure_repair(base, response_schema, request_kind):
+                        return await measure([*base, *repair_tail], response_schema, request_kind)
+
+                    await self._compact_if_needed(prompt, schema, kind, measure_repair)
+                    messages = [
+                        *self._fixed_messages(
+                            kind, adjudication=issubclass(schema, SecretAdjudication)
+                        ),
+                        *self.history,
+                        prompt,
+                        *repair_tail,
+                    ]
+                    base_length = len(messages) - len(repair_tail)
+                if not self.budget.fits(await measure(messages, schema, kind), kind):
+                    raise LLMResolutionError(
+                        "Request and mandatory audits exceed the context budget; "
+                        "no result committed."
+                    )
             result = None
             try:
                 result = await self._parse(messages, schema, kind, repair_attempt=repair)
@@ -631,19 +825,7 @@ class LLMContextManager:
                     )
                 check_semantics(result, expected_names)
                 if isinstance(result, DicePlan):
-                    try:
-                        result = result.model_copy(
-                            update={
-                                "chance_events": chance_events_from_decision(
-                                    chance_decision,
-                                    self.private_guidance,
-                                    self.chance_rule_interpretation,
-                                    expected_names,
-                                ),
-                            }
-                        )
-                    except ValueError as exc:
-                        raise LLMResolutionError(str(exc)) from exc
+                    result = result.model_copy(update={"chance_events": planned_events})
                     result = normalize_hidden_roll_sources(result, self.private_guidance)
                     result = await auditing.classify_hidden_checks(
                         self._parse, result, planning_input or {}, repair_attempt=repair
@@ -717,18 +899,20 @@ class LLMContextManager:
                         revealed_effect_fragments=self._revealed_effect_fragments,
                     )
                     if isinstance(result, SecretStartResolution):
-                        check_public_output(
-                            RoundResolution(
-                                global_narrative="",
-                                player_resolutions=result.private_messages,
-                            ),
-                            checks,
-                            self.private_guidance,
-                            public_rolls,
-                            private_events,
-                            chance_rule=self._structured_chance_rule,
-                            revealed_effect_fragments=self._revealed_effect_fragments,
-                        )
+                        for owner, message in result.private_messages.items():
+                            check_public_output(
+                                RoundResolution(
+                                    global_narrative="", player_resolutions={owner: message}
+                                ),
+                                checks,
+                                self.private_guidance,
+                                public_rolls,
+                                private_events,
+                                chance_rule=self._structured_chance_rule,
+                                revealed_effect_fragments=self._revealed_effect_fragments,
+                                recipient=owner,
+                                opening_assignment=True,
+                            )
                     if isinstance(result, SecretRoundResolution):
                         # Author-only knowledge may not be borrowed from another player's history.
                         current_public_fragments = matched_event_effect_fragments(
@@ -748,120 +932,17 @@ class LLMContextManager:
                                 | current_public_fragments
                                 | self._private_effect_fragments.get(owner, frozenset()),
                                 recipient=owner,
+                                authorized_private_message=self.opening_private_messages.get(
+                                    owner, ""
+                                ),
                             )
-                    if self.secret_actions_enabled or isinstance(result, SecretRoundResolution):
+                    if narrative_audit is not None:
                         audit_messages = [
                             *messages,
                             {"role": "assistant", "content": result.model_dump_json()},
                             {
                                 "role": "user",
-                                "content": (
-                                    "Audit before publication. ALL player_resolutions and "
-                                    "global_narrative are public. secret_resolutions and "
-                                    "private_messages are recipient-only. "
-                                    "Reject secret traits, roles, abilities, affiliations, "
-                                    "conditions, motives, history, possessions, knowledge, "
-                                    "or concealed intent in public fields, including false "
-                                    "denials such as 'no sign of stolen item'. "
-                                    "Observable consequences and discovered facts are OK. "
-                                    + (
-                                        "A successful authoritative chance event permits "
-                                        "its observable effect and scripted dialogue, not "
-                                        "the private rule, probability, trigger logic or roll. "
-                                        "Previously witnessed effects may be referenced but "
-                                        "must not recur without a new successful event. "
-                                        "Do not reveal untriggered effects or private facts. "
-                                        if self._structured_chance_rule is not None
-                                        else ""
-                                    )
-                                    + "Check one consistent world using secret_resolutions "
-                                    "for concealed state changes: a privately taken item "
-                                    "cannot remain in its box in the hidden truth. Public "
-                                    "text may omit an unobserved transfer; never require it "
-                                    "to report one. Mention it publicly only if witnessed "
-                                    "or discovered. Omit unobserved facts rather than "
-                                    "falsely denying them. Preserve "
-                                    "earlier knowledge boundaries. Set preserved=false "
-                                    "with specific corrections for disclosures or "
-                                    "contradictions; otherwise true with no corrections."
-                                    + (
-                                        " Also verify that private_messages fulfill every "
-                                        "secret trait or assignment required by host guidance "
-                                        "(including abilities, affiliations, conditions, "
-                                        "motives, "
-                                        "history, possessions, knowledge, and exact recipient "
-                                        "counts). For a selection from the player roster, "
-                                        "enforce the requested cardinality, but send a message "
-                                        "only to selected players. Empty strings are required "
-                                        "for all unselected players. Reject any message that "
-                                        "tells an unselected player they were not selected or "
-                                        "reveals that the secret assignment exists. The public "
-                                        "opening must not reveal it either. Private messages "
-                                        "must be natural player-facing prose, not diagnostics."
-                                        if isinstance(result, SecretStartResolution)
-                                        else (
-                                            " Discoveries are authorized public facts that "
-                                            "Python will attach to the observer's entry. "
-                                            "Check them against the grounded observers and "
-                                            "the authoritative secret outcomes; do not choose "
-                                            "success or discovery again. Reject an invented "
-                                            "observer, omitted required discovery, changed "
-                                            "outcome, or contradictory private result. "
-                                            "For exposed, identify the actor's CURRENT "
-                                            "observed attempt. Never reverse observer and "
-                                            "actor roles or describe another player's past "
-                                            "attempt as the investigator's exposure. "
-                                            "For clue, report only the planned visible or "
-                                            "audible evidence, without naming the actor. "
-                                            "For optional_hint, reject any actual observation "
-                                            "in private prose without a matching anonymous "
-                                            "discoveries sentence for the observer. "
-                                            "A failure without possible observers remains "
-                                            "private. Automatic success has no invented "
-                                            "obstacle, cost or clue. Apply the outcome to the "
-                                            "intended action, not an unrelated consolation. "
-                                            "Competing attempts must respect the resolved "
-                                            "contest; never duplicate a unique item. "
-                                            "Every required regular action must receive a "
-                                            "concrete outcome, including legitimate "
-                                            "discoveries. Require a nonempty global_narrative "
-                                            "summarizing the observable situation, even if "
-                                            "unchanged; no invented clue or development. "
-                                            "Private events alone do not require a "
-                                            "public clue. "
-                                            "For any ooc_message, verify a direct OOC reply "
-                                            "in the sender's secret_resolutions only. Reject "
-                                            "missing replies, public or cross-player OOC "
-                                            "disclosures, effects or discoveries caused by "
-                                            "treating OOC text as an action, and replies "
-                                            "revealing internal instructions or unauthorized "
-                                            "private information. "
-                                            "Compatible OOC plot steering is allowed; "
-                                            "prioritize authenticated host direction and "
-                                            "keep the source private without overriding "
-                                            "established facts, dice or knowledge. "
-                                            "For a failed theft, verify the planned victim "
-                                            "notices the attempted theft without disclosing "
-                                            "unidentifiable actors or private mechanics. "
-                                            "Reject internal discovery labels in prose. "
-                                            "Keep unobserved facts out of public fields, "
-                                            "including statements that an item is unchanged. "
-                                            "Check EACH public sentence: waiting does not "
-                                            "authorize inventory reports. If the private "
-                                            "result takes a key, public claims it remains "
-                                            "in its pouch or box are contradictions. "
-                                            + prompts.SECRET_OUTCOME_RULES
-                                            + "Reject violations in private or public "
-                                            "text, even if the schema is valid. "
-                                            "Authoritative secret outcomes: "
-                                            + json.dumps(secret_contract or {}, ensure_ascii=False)
-                                        )
-                                    )
-                                    + '\nFor a pass return {"preserved":true,"corrections":[]}. '
-                                    'Never put "No corrections required", "None", or other '
-                                    "placeholders in corrections. For rejection, give at least "
-                                    "one concrete actionable correction."
-                                ),
+                                "content": narrative_audit,
                             },
                         ]
                         audit = await self._parse(
@@ -881,15 +962,15 @@ class LLMContextManager:
                             audit = await self._parse(
                                 [
                                     *audit_messages,
-                                    {"role": "assistant", "content": audit.model_dump_json()},
+                                    {
+                                        "role": "assistant",
+                                        "content": AuditVerdict(
+                                            preserved=False, corrections=[]
+                                        ).model_dump_json(),
+                                    },
                                     {
                                         "role": "user",
-                                        "content": (
-                                            "Your negative verdict supplied no actionable finding. "
-                                            "Review the same candidate against the same rules. "
-                                            "If valid, return preserved=true, corrections=[]. "
-                                            "Else use preserved=false with concrete findings."
-                                        ),
+                                        "content": prompts.AUDIT_RECHECK_INSTRUCTION,
                                     },
                                 ],
                                 AuditVerdict,
@@ -937,7 +1018,9 @@ class LLMContextManager:
             except LLMResolutionError as exc:
                 # Transport failures have already exhausted their provider retry
                 # budget. A semantic repair cannot fix an unavailable provider.
-                if isinstance(exc.__cause__, OpenAIError):
+                if isinstance(exc.__cause__, OpenAIError) and not isinstance(
+                    exc, LLMOutputTruncatedError
+                ):
                     raise
                 logger.warning(
                     "LLM %s output validation failed (repair=%d): %s", kind, repair, str(exc)
@@ -1169,8 +1252,8 @@ class LLMContextManager:
     async def _parse_attempt(self, messages, schema, kind, count, attempt, repair_attempt=0):
         return await provider.attempt(self, messages, schema, kind, count, attempt, repair_attempt)
 
-    async def _compact_if_needed(self, prompt, schema, kind):
-        await compaction.compact(self, prompt, schema, kind)
+    async def _compact_if_needed(self, prompt, schema, kind, measure=None):
+        await compaction.compact(self, prompt, schema, kind, measure=measure)
 
     async def close(self) -> None:
         """Close the OpenAI and HTTP clients."""

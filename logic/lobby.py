@@ -53,7 +53,13 @@ class LobbyMixin:
             if not authorize():
                 return
             LOGGER.info("Client event rejected event=%s", payload.event_type)
-            await self._send_error(client_id, str(exc))
+            if payload.event_type == "action":
+                error = await self.action_rejection(client_id, payload.data, str(exc))
+                if not authorize():
+                    return
+                await self.sender.send_personal(client_id, ServerEvent(type="error", payload=error))
+            else:
+                await self._send_error(client_id, str(exc))
             if payload.event_type == "action":
                 async with self.effects_lock:
                     async with self.lock:
@@ -66,6 +72,43 @@ class LobbyMixin:
                         await self.sender.send_personal(client_id, directive)
         finally:
             CURRENT_OWNER.reset(token)
+
+    async def action_rejection(
+        self: "GameEngine", client_id: str, data: object, message: str
+    ) -> dict[str, object]:
+        """Return an owner-only, scoped rejection without reflecting submitted text."""
+        error: dict[str, object] = {"msg": message}
+        if not isinstance(data, dict):
+            return error
+        action_id = data.get("action_id")
+        session_id = data.get("session_id")
+        number = data.get("round_number")
+        if (
+            not isinstance(action_id, str)
+            or not 1 <= len(action_id) <= 64
+            or not isinstance(session_id, str)
+            or len(session_id) > 36
+            or type(number) is not int
+        ):
+            return error
+        async with self.lock:
+            can_resubmit = (
+                session_id == self.session_id
+                and number == self.round_counter + 1
+                and (client_id, action_id) not in self.accepted_actions
+            )
+            try:
+                self._action_allowed(client_id)
+            except ValueError:
+                can_resubmit = False
+        return {
+            **error,
+            "code": "action_rejected",
+            "action_id": action_id,
+            "session_id": session_id,
+            "round_number": number,
+            "can_resubmit": can_resubmit,
+        }
 
     async def _authenticate(
         self: "GameEngine",

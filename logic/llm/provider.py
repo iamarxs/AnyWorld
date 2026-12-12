@@ -166,7 +166,7 @@ async def attempt(
             "repair_attempt": repair_attempt,
             "attempt": attempt + repair_attempt + 1,
             "estimated_input_tokens": count,
-            "configured_output_tokens": self.budget.output_limit(kind),
+            "configured_output_tokens": self.budget.configured_output_limit(kind),
             "thinking_output_tokens": self.budget.thinking_output_limit(kind),
             "request_output_tokens": self.budget.request_output_limit(kind),
             "counting_method": self.token_count_method,

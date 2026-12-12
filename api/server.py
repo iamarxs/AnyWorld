@@ -304,6 +304,13 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
                         )
                         if not budget.accept(client_id):
                             error = {"msg": "Message rate exceeded; please wait."}
+                            if (
+                                isinstance(raw_payload, dict)
+                                and raw_payload.get("event_type") == "action"
+                            ):
+                                error = await websocket.app.state.engine.action_rejection(
+                                    client_id, raw_payload.get("data"), error["msg"]
+                                )
                             if history:
                                 error.update(
                                     code="journal_rate_limited",
@@ -365,6 +372,14 @@ def create_app(resolver_factory=LLMContextManager) -> FastAPI:
                         "Invalid message schema." if isinstance(exc, ValidationError) else str(exc)
                     )
                     error = {"msg": message}
+                    if (
+                        authenticated
+                        and isinstance(raw_payload, dict)
+                        and raw_payload.get("event_type") == "action"
+                    ):
+                        error = await websocket.app.state.engine.action_rejection(
+                            client_id, raw_payload.get("data"), message
+                        )
                     if (
                         authenticated
                         and isinstance(raw_payload, dict)
