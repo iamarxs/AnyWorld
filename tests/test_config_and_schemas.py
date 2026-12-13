@@ -190,6 +190,22 @@ def test_openai_schema_omits_unsupported_strict_keywords() -> None:
     assert "maxItems" not in rendered
 
 
+@pytest.mark.parametrize("provider", ["compatible", "openai"])
+@pytest.mark.parametrize(
+    "source", ["The door has an invisible alarm.", 'The passphrase is "MOON".']
+)
+def test_dice_schema_accepts_quoted_private_guidance(provider, source):
+    """OpenAI rejects literal quotes in strict enums, not ordinary string fields."""
+    schema = participant_schema(
+        DicePlan, ("Alice",), allow_hidden=True, provider=provider, private_sources=(source,)
+    ).model_json_schema()
+    field = schema["properties"]["hidden_roll_sources"]["properties"]["Alice"]
+    if provider == "openai" and '"' in source:
+        assert field == {"type": "string"}
+    else:
+        assert field["enum"] == ["", source]
+
+
 def test_settings_reports_malformed_yaml(tmp_path: Path) -> None:
     """Report malformed YAML as a ConfigLoadError."""
     config = tmp_path / "config.yaml"

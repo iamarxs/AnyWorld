@@ -7,6 +7,7 @@ import pytest
 from core.config import settings
 from core.schemas import (
     AuditVerdict,
+    EvidenceAuditVerdict,
     ChanceEvent,
     ChanceEventResult,
     RoundResolution,
@@ -204,6 +205,15 @@ def test_triggered_event_commits_audience_scoped_fragments(monkeypatch, secret_m
 
         def respond(call):
             schema = call["response_format"]
+            if schema is EvidenceAuditVerdict:
+                return schema(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=True,
+                    findings=[],
+                )
             if schema is AuditVerdict:
                 if (
                     "previously_witnessed_effect" in call["messages"][-1]["content"]

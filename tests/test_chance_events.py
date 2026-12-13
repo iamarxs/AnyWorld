@@ -592,9 +592,15 @@ def test_unsupported_hidden_sources_keep_action_roll_public(source):
     assert plan.hidden_rolls == [] and plan.hidden_roll_sources == {}
 
 
-def test_valid_private_source_keeps_its_check_hidden():
+@pytest.mark.parametrize(
+    "guidance",
+    [
+        "The locked gate conceals a private alarm.",
+        'The locked gate opens only with the passphrase "MOON".',
+    ],
+)
+def test_valid_private_source_keeps_its_check_hidden(guidance):
     manager = LLMContextManager(FakeClient())
-    guidance = "The locked gate conceals a private alarm."
     manager.set_genesis("A gate", guidance)
     plan = normalize_hidden_roll_sources(
         DicePlan(

@@ -5,6 +5,12 @@
 This guide runs the game directly with Python. For Docker, use
 [DOCKER.md](DOCKER.md), including its [Quick Startup](DOCKER.md#quick-startup).
 
+To play with hidden objectives, private actions or private conversations with the AI,
+turn on **Enable secret actions** when creating a scenario. There is no separate
+installation step. See the [player guide](README.md#secret-actions-optional) for
+examples and privacy limitations. Choose a capable AI model if you plan to use this
+optional feature, and allow additional time for the AI to resolve each round.
+
 ## Download the project
 
 Clone the repository, or download and extract its ZIP from
@@ -387,27 +393,37 @@ to assess narration, consistency and reliability. Also note that model tests hel
 compare settings; a high score does not guarantee a good Dungeon Master.
 
 Benchmark reports include chance-rule effects and model output. They are diagnostic
-results rather than full game transcripts. The benchmark script is the one tracked
-file under the otherwise ignored `benchmarks/` directory; generated JSON reports
-and other benchmark scripts remain ignored.
+results rather than full game transcripts. Generated JSON reports in `benchmarks/`
+are ignored by Git.
 
 #### Secret-action quality check
 
-This opt-in synthetic check uses the configured backend to exercise secret actions and their
-privacy across three rounds. It temporarily forces frequent compaction in its process and writes
-the private synthetic actions, results, dice, durable memory, usage and elapsed time to JSON.
-Review the generated prose for disclosures and contradictions; successful parsing alone is not a
-quality pass. This is a variable-output quality check, not a deterministic benchmark score.
+The secret-action benchmark runs short simulated adventures using the configured AI.
+It checks how well the AI handles competing players, hidden acquisitions, discovery,
+private assignments and remembering secrets later in the story. There are ten fixed
+scenarios, with 37 rounds in total. Tests use the same predetermined secret dice so
+that different models and settings can be compared more fairly.
+
+The benchmark uses the same AI settings and memory management as normal gameplay,
+from `config.yaml` and any environment overrides. All benchmark adventures explicitly
+request English narration for consistent comparisons; this does not restrict the
+language of normal OpenAI games. The benchmark saves synthetic actions,
+results, private information, timings and
+other diagnostic details to JSON. A completed test is a useful indication of
+reliability but cannot guarantee that a real adventure will be consistent or
+free of accidental disclosures. Read the generated story as well as the pass/fail
+results, and repeat tests to check for consistent performance.
 
 Run it from the repository root without starting the game server. It makes real inference calls;
-the required `--live` flag makes that explicit. Start the selected model server first, and use a
-different output filename for each run.
+the required `--live` flag makes that explicit. Start the selected model server first
+if using a local model, and use a different output filename for each run.
 
 Linux or macOS:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python -B -m benchmarks.check_secret_actions \
-  --live --output benchmarks/secret-actions-<model-name>.json
+  --live --scenario independent-actions --input-style first-person \
+  --output benchmarks/secret-actions-first-person.json
 ```
 
 Windows PowerShell:
@@ -415,8 +431,45 @@ Windows PowerShell:
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = "1"
 .\venv\Scripts\python.exe -B -m benchmarks.check_secret_actions `
-  --live --output benchmarks\secret-actions-<model-name>.json
+  --live --scenario independent-actions --input-style first-person `
+  --output benchmarks\secret-actions-first-person.json
 ```
+
+Windows Git Bash can also run all ten scenarios using the installed virtual environment:
+
+```bash
+BENCH_OUTPUT_DIR=benchmarks/full-results bash runbench.sh --all
+BENCH_OUTPUT_DIR=benchmarks/first-person-results bash runbench.sh --all --first-person
+```
+
+Without `--all`, the script runs the original four competing-player scenarios.
+Use `--extended` instead to run the six additional scenarios only.
+The first-person option uses inputs such as "I quietly pocket the key" instead
+of "Quietly pocket the key", with the same situations and expectations. It
+adds a `-first-person` suffix to the output filenames.
+Use `--force-compaction` to reproduce the earlier stress tests, which deliberately
+make the AI summarize its memory after very few rounds. Without this option, memory
+summaries follow your usual configuration and are not required for a test to pass.
+The option only affects the benchmark, not your saved configuration or normal games.
+
+To test OpenAI's cloud models, set `provider: "openai"` and your chosen `model_name`
+in the `llm` section of `config.yaml`, with your API key in `AD_LLM__API_KEY` in
+`.env`. Alternatively, switch the provider just for a Git Bash benchmark run:
+
+```bash
+AD_LLM__PROVIDER=openai BENCH_OUTPUT_DIR=benchmarks/openai-results bash runbench.sh --all --first-person
+```
+
+This uses your configured model and other AI settings without changing normal gameplay.
+Add `--force-compaction` if comparing against earlier stress-test results.
+Cloud runs make paid API requests, including any automatic retries and memory summaries.
+The console identifies the selected provider and model, and the JSON reports include
+the effective AI settings (excluding API keys, endpoint addresses and system prompts).
+
+Choose a new output folder for each repeat so that previous results are not overwritten.
+Keep the model, context size and other settings the same when comparing runs.
+The reports distinguish completed rounds, errors and retries; a scenario can
+pass after a successful automatic retry.
 
 The program closes its inference client on completion. Ctrl+C stops it; it does not start or stop
 the separately managed model server.
@@ -429,8 +482,9 @@ For a 16 GB NVIDIA GPU, the recommended local model is:
 - File: `gemma-4-26B-A4B-it-qat-uncensored-heretic-UDmerge-Q4_K_XXL.gguf`.
 
 Weights occupy about 14.3 GB, excluding KV cache and runtime allocations.
-The supplied settings passed a short game on a 16 GB RTX 5070 Ti, but the
-131,072-token setting is not guaranteed to fit every 16 GB card. CPU-only
+An earlier 131,072-token configuration passed a short game on a 16 GB RTX 5070 Ti.
+The supplied Docker configuration now starts at 65,536 tokens; available memory
+still varies across 16 GB cards. CPU-only
 inference is too slow for the supported game setup.
 
 [Docker Quick Startup](DOCKER.md#quick-startup) downloads this model and uses the
@@ -456,6 +510,14 @@ three when supported by the selected model; `top_k`, `min_p`, and `repeat_penalt
 are compatible-provider extensions. Smaller
 context limits cause more frequent summaries; summary checks do not guarantee
 perfect recall.
+
+A 64K context window is a reasonable starting point for many adventures, especially
+if a larger window slows your computer down. Longer games or larger groups may benefit
+from 128K or more if your hardware supports it. Smaller context windows may require
+the AI to summarize older events more often; monitor narrative continuity and response
+times in actual play rather than assuming the short benchmarks represent a long game.
+Anyworld detects the available context size from a compatible llama.cpp server when
+that information is available.
 
 ### HTTPS certificates
 

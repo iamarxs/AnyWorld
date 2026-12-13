@@ -30,7 +30,7 @@ from support import FakeClient, secret_check
 from support import memory
 from core.schemas import ContextSummary, SummaryAudit
 from core.schemas import ActionInput, ScenarioInput
-from core.schemas import AuditVerdict
+from core.schemas import AuditFinding, EvidenceAuditVerdict
 from test_engine import build_started_game, payload
 from test_engine import authenticate
 from logic.engine import GameEngine
@@ -168,13 +168,24 @@ def test_start_audit_rejects_telling_unselected_player_about_secret(monkeypatch)
 
     def respond(call):
         schema = call["response_format"]
-        if schema is AuditVerdict:
+        if schema is EvidenceAuditVerdict:
             audit = call["messages"][-1]["content"]
             assert "Empty strings are required" in audit
             assert "reveals that the secret assignment exists" in audit
-            return AuditVerdict(
+            return EvidenceAuditVerdict(
+                partial_progress=[],
+                exposure_results=[],
+                discovery_claims=[],
+                regular_results=[],
                 preserved=False,
-                corrections=["An unselected player was told about the witch assignment."],
+                findings=[
+                    AuditFinding(
+                        field_path=["private_messages", "Bob"],
+                        evidence="You are not the witch.",
+                        violation="An unselected player was told about the witch assignment.",
+                        correction="Clear the message.",
+                    )
+                ],
             )
         return schema(
             global_narrative="Alice and Bob arrive in Salem.",
@@ -206,8 +217,22 @@ def test_privacy_audit_rejection_preserves_history_on_later_regular_round(monkey
 
     async def run():
         def respond(call):
-            if call["response_format"] is AuditVerdict:
-                return AuditVerdict(preserved=False, corrections=["Public prose exposes theft."])
+            if call["response_format"] is EvidenceAuditVerdict:
+                return EvidenceAuditVerdict(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=False,
+                    findings=[
+                        AuditFinding(
+                            field_path=["player_resolutions", "Alice"],
+                            evidence="Alice conceals the stolen key.",
+                            violation="Public prose exposes theft.",
+                            correction="Describe waiting.",
+                        )
+                    ],
+                )
             return RoundResolution(
                 player_resolutions={"Alice": "Alice conceals the stolen key."},
                 global_narrative="The bell rings.",

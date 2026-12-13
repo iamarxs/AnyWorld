@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, create_model, model_validator
 from core.schemas import (
     ChanceEvent,
     ContextSummary,
+    SecretContextSummary,
     DicePlan,
     RoundResolution,
     SecretRoundResolution,
@@ -17,6 +18,7 @@ from core.schemas import (
     SecretDicePlan,
     SecretCheck,
     SecretAdjudication,
+    KnowledgeRevelation,
 )
 
 
@@ -32,6 +34,8 @@ def participant_schema(
     optional_hint_names: tuple[str, ...] = (),
     discovery_names: tuple[str, ...] | None = None,
     ooc_names: tuple[str, ...] = (),
+    knowledge_ids: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    revelation_ids: tuple[str, ...] | None = None,
 ) -> type[BaseModel]:
     """Constrain generated object keys to the actual party, including empty openings."""
     field = (
@@ -57,6 +61,13 @@ def participant_schema(
         )
     }
     if issubclass(base, DicePlan):
+        # OpenAI strict output rejects double quotes inside enum string literals.
+        # Host guidance is arbitrary prose, so retain the source field but let the
+        # existing exact-source normalization and focused audit enforce eligibility
+        # whenever a quoted line cannot safely be represented in the schema.
+        constrain_sources = private_sources is not None and not (
+            provider == "openai" and any('"' in source for source in private_sources)
+        )
         fields["chance_events"] = (
             list[ChanceEvent],
             Field(max_length=0),
@@ -68,11 +79,7 @@ def participant_schema(
                     "properties": {
                         name: {
                             "type": "string",
-                            **(
-                                {"enum": ["", *private_sources]}
-                                if private_sources is not None
-                                else {}
-                            ),
+                            **({"enum": ["", *private_sources]} if constrain_sources else {}),
                         }
                         for name in names
                     },
@@ -94,9 +101,41 @@ def participant_schema(
         )
     elif issubclass(base, RoundResolution) and names:
         fields["global_narrative"] = (str, Field(min_length=1))
-    elif base is ContextSummary:
+    elif issubclass(base, ContextSummary):
         fields["world_state"] = (str, Field(min_length=1))
     validators = {}
+    if issubclass(base, SecretContextSummary):
+        allowed = dict(knowledge_ids)
+        fields["knowledge_refs"] = (
+            dict[str, list[str]],
+            Field(
+                default_factory=dict,
+                json_schema_extra={
+                    "properties": {
+                        name: {
+                            "type": "array",
+                            "items": {"type": "string", **({"enum": list(ids)} if ids else {})},
+                            **({"maxItems": 0} if not ids else {}),
+                        }
+                        for name, ids in knowledge_ids
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+        )
+
+        @model_validator(mode="after")
+        def validate_knowledge(result):
+            if any(
+                name not in allowed
+                or len(refs) != len(set(refs))
+                or not set(refs) <= set(allowed[name])
+                for name, refs in result.knowledge_refs.items()
+            ):
+                raise ValueError("Summary claimed an unauthorized secret knowledge reference.")
+            return result
+
+        validators["validate_knowledge"] = validate_knowledge
     if issubclass(base, SecretDicePlan):
         if not set(secret_names) <= set(names):
             raise ValueError("Secret check owners must be participants.")
@@ -198,6 +237,34 @@ def participant_schema(
             return result
 
         validators["validate_discoveries"] = validate_discoveries
+        if revelation_ids is not None:
+            # The ledger, not the model's memory, determines eligible source IDs.
+            # Keep the runtime evidence check for providers that ignore schema constraints.
+            fields["knowledge_revelations"] = (
+                list[KnowledgeRevelation],
+                Field(
+                    default_factory=list,
+                    max_length=100 if revelation_ids else 0,
+                    json_schema_extra={
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "fact_id": {
+                                    "type": "string",
+                                    **({"enum": list(revelation_ids)} if revelation_ids else {}),
+                                },
+                                "recipient": {
+                                    "type": "string",
+                                    "enum": ["", *discovery_names],
+                                },
+                                "evidence": {"type": "string", "minLength": 1, "maxLength": 2000},
+                            },
+                            "required": ["fact_id", "recipient", "evidence"],
+                            "additionalProperties": False,
+                        }
+                    },
+                ),
+            )
     if issubclass(base, SecretStartResolution):
         fields["private_messages"] = (
             dict[str, str],

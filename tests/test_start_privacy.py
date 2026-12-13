@@ -5,7 +5,13 @@ import asyncio
 import pytest
 
 from core.config import settings
-from core.schemas import AuditVerdict, ScenarioTitle, SecretStartResolution, StructuredChanceRule
+from core.schemas import (
+    AuditVerdict,
+    EvidenceAuditVerdict,
+    ScenarioTitle,
+    SecretStartResolution,
+    StructuredChanceRule,
+)
 from logic.dice import combine_private_guidance, structured_rule_text
 from logic.llm.errors import LLMResolutionError
 from logic.llm.request_kind import RequestKind
@@ -49,9 +55,16 @@ def test_title_opening_and_repairs_never_receive_future_chance_effect(monkeypatc
             schema = call["response_format"]
             if schema is ScenarioTitle:
                 return ScenarioTitle(title="A tavern mystery")
-            if schema is AuditVerdict:
-                assert '"preserved":true,"corrections":[]' in context
-                return AuditVerdict(preserved=True, corrections=["No corrections required."])
+            if schema is EvidenceAuditVerdict:
+                assert "set preserved=true and findings=[]" in context
+                return EvidenceAuditVerdict(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=True,
+                    findings=[],
+                )
             assert issubclass(schema, SecretStartResolution)
             openings.append(call)
             # Simulate an accidental occurrence even though the future effect was not supplied.
@@ -91,10 +104,15 @@ def test_inconclusive_negative_audit_is_never_accepted_without_positive_recheck(
 
         def respond(call):
             schema = call["response_format"]
-            if schema is AuditVerdict:
+            if schema is EvidenceAuditVerdict:
                 audits.append(call)
-                return AuditVerdict(
-                    preserved=len(audits) > 1, corrections=["No corrections required."]
+                return EvidenceAuditVerdict(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=len(audits) > 1,
+                    findings=[],
                 )
             opening_calls.append(call)
             return schema(
@@ -111,7 +129,7 @@ def test_inconclusive_negative_audit_is_never_accepted_without_positive_recheck(
             assert "Alice" in result.global_narrative
             assert len(audits) == 2
         else:
-            with pytest.raises(LLMResolutionError, match="preserved=False"):
+            with pytest.raises(LLMResolutionError, match="inconclusive"):
                 await manager.generate_start_state(["Alice"])
             assert manager.history == [] and len(audits) == 1
         assert len(opening_calls) == 1

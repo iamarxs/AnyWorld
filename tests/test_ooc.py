@@ -8,7 +8,8 @@ from pydantic import ValidationError
 
 from core.config import settings
 from core.schemas import (
-    AuditVerdict,
+    EvidenceAuditVerdict,
+    PlanningAuditVerdict,
     DicePlan,
     SecretAdjudication,
     SecretDicePlan,
@@ -67,8 +68,17 @@ def test_ooc_resolution_schema_and_audit(monkeypatch, mixed):
 
         def respond(call):
             schema = call["response_format"]
-            if schema is AuditVerdict:
-                return schema(preserved=True, corrections=[])
+            if schema is PlanningAuditVerdict:
+                return schema(findings=[])
+            if schema is EvidenceAuditVerdict:
+                return schema(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=True,
+                    findings=[],
+                )
             if issubclass(schema, DicePlan):
                 data = {
                     "rolls": {"Alice": False},

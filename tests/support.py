@@ -1,9 +1,16 @@
 """Shared deterministic clients and resolver contracts for offline tests."""
 
 from types import SimpleNamespace
+import json
 
 from core.schemas import (
     AuditVerdict,
+    EvidenceAuditVerdict,
+    PlanningAuditVerdict,
+    RegularResultEvidence,
+    ExposureEvidence,
+    PartialProgressEvidence,
+    ConcealedChangeEvidence,
     ContextSummary,
     DicePlan,
     SecretDicePlan,
@@ -27,7 +34,8 @@ def secret_check(required=False, observers=(), contest="", theft_victim=""):
         observers=list(observers),
         identifies_actor=bool(observers),
         contest=contest,
-        theft_victim=theft_victim,
+        custody="individual" if theft_victim else "shared" if contest else "none",
+        custodian=theft_victim,
     )
 
 
@@ -178,6 +186,17 @@ class FakeClient:
         result = self.result
         if callable(result):
             result = result(kwargs)
+        elif kwargs["response_format"] is PlanningAuditVerdict:
+            result = PlanningAuditVerdict(findings=[])
+        elif kwargs["response_format"] is EvidenceAuditVerdict:
+            result = EvidenceAuditVerdict(
+                partial_progress=[],
+                exposure_results=[],
+                discovery_claims=[],
+                regular_results=[],
+                preserved=True,
+                findings=[],
+            )
         elif kwargs["response_format"] is AuditVerdict:
             result = AuditVerdict(preserved=True, corrections=[])
         elif isinstance(result, DicePlan) and kwargs["response_format"] in (
@@ -212,6 +231,73 @@ class FakeClient:
                     },
                 )
         schema = kwargs["response_format"]
+        if isinstance(result, EvidenceAuditVerdict):
+            contract = {}
+            for message in reversed(kwargs["messages"]):
+                marker = "Authoritative secret outcomes: "
+                if marker in message["content"]:
+                    contract, _ = json.JSONDecoder().raw_decode(
+                        message["content"].split(marker, 1)[1]
+                    )
+                    break
+            for message in reversed(kwargs["messages"]):
+                if message["role"] != "assistant":
+                    continue
+                try:
+                    candidate = json.loads(message["content"])
+                except ValueError:
+                    continue
+                if isinstance(candidate, dict) and "player_resolutions" in candidate:
+                    result = result.model_copy(
+                        update={
+                            "regular_results": result.regular_results
+                            or [
+                                RegularResultEvidence(
+                                    actor=name,
+                                    field_path=["player_resolutions", name],
+                                    status="completed",
+                                    evidence=text,
+                                )
+                                for name, text in candidate["player_resolutions"].items()
+                            ],
+                            "partial_progress": result.partial_progress
+                            or [
+                                PartialProgressEvidence(
+                                    actor=name,
+                                    status="progress",
+                                    evidence=text,
+                                    change_kind="preparation",
+                                    benefit=text,
+                                )
+                                for name, text in candidate.get("secret_resolutions", {}).items()
+                                if contract.get(name, {}).get("outcome") == "partial_success"
+                            ],
+                            "concealed_changes": result.concealed_changes
+                            or [
+                                ConcealedChangeEvidence(
+                                    actor=name,
+                                    status="not_public",
+                                    field_path=[],
+                                    evidence="",
+                                    observer="",
+                                    observation_path=[],
+                                    observation_evidence="",
+                                )
+                                for name, outcome in contract.items()
+                                if outcome.get("goal_completed")
+                                and outcome.get("discovery") in {"none", "optional_hint"}
+                            ],
+                            "exposure_results": result.exposure_results
+                            or [
+                                ExposureEvidence(
+                                    actor=name, status="witnessed_attempt", evidence=text
+                                )
+                                for name, text in candidate.get("discoveries", {}).items()
+                                if text and name.casefold() in text.casefold()
+                            ],
+                        }
+                    )
+                    break
         if (
             issubclass(schema, SecretAdjudication)
             and isinstance(result, RoundResolution)

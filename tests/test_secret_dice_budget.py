@@ -8,7 +8,7 @@ import pytest
 from openai import LengthFinishReasonError
 
 from core.config import settings
-from core.schemas import AuditVerdict, DicePlan, SecretCheck, SecretDicePlan
+from core.schemas import PlanningAuditVerdict, DicePlan, SecretCheck, SecretDicePlan
 from logic.llm import prompts
 from logic.llm.errors import LLMResolutionError
 from logic.llm.pipeline_budget import measure_pipeline
@@ -68,13 +68,14 @@ def test_preflight_provider_retry_and_metering_share_the_expanded_cap(
             observers=[],
             identifies_actor=False,
             contest="",
-            theft_victim="",
+            custody="none",
+            custodian="",
         )
 
         def respond(call):
             schema = call["response_format"]
-            if schema is AuditVerdict:
-                return AuditVerdict(preserved=True, corrections=[])
+            if schema is PlanningAuditVerdict:
+                return PlanningAuditVerdict(findings=[])
             if len(client.calls) == 1:
                 return LengthFinishReasonError(completion=SimpleNamespace(usage=None))
             return schema(

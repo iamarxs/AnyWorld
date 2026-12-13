@@ -112,7 +112,8 @@ class TokenBudget:
                 observers=[],
                 identifies_actor=False,
                 contest="",
-                theft_victim="",
+                custody="none",
+                custodian="",
             )
             plan = SecretDicePlan(
                 rolls=dict.fromkeys(names, True),

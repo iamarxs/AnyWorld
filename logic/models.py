@@ -14,6 +14,7 @@ from core.schemas import (
     ServerEvent,
     StructuredChanceRule,
 )
+from logic.knowledge import KnowledgeFact
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +80,7 @@ class PreparedResolution:
     revision: int = 0
     revealed_effect_fragments: frozenset[str] = frozenset()
     private_effect_fragments: tuple[tuple[str, frozenset[str]], ...] = ()
+    knowledge_ledger: tuple[KnowledgeFact, ...] = ()
 
 
 class GameState(Enum):

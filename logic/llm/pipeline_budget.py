@@ -14,6 +14,8 @@ class AuditReserve:
     messages: list[dict[str, str]]
     include_primary: bool = False
     include_candidate: bool = False
+    schema: type[BaseModel] = AuditVerdict
+    extra_input_tokens: int = 0
 
 
 async def measure_pipeline(
@@ -33,10 +35,11 @@ async def measure_pipeline(
     primary_cap = budget.request_output_limit(kind)
     for audit in audits:
         audit_messages = [*(messages if audit.include_primary else []), *audit.messages]
-        audit_count = await budget.input_tokens(audit_messages, AuditVerdict, audit.kind)
+        audit_count = await budget.input_tokens(audit_messages, audit.schema, audit.kind)
         count = max(
             count,
             audit_count
+            + audit.extra_input_tokens
             + (primary_cap if audit.include_candidate else 0)
             + budget.request_output_limit(audit.kind)
             - primary_cap,

@@ -13,6 +13,7 @@ from core.schemas import (
     RoundResolution,
     ChanceEventResult,
     SecretRoundResolution,
+    SecretAdjudication,
     StructuredChanceRule,
 )
 from .errors import LLMResolutionError, PrivacyDisclosureError
@@ -23,6 +24,178 @@ from logic.dice import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def neutral_concealed_contest_failures(result: SecretAdjudication, outcomes):
+    """Render a narrow English failure with no authorized rival knowledge.
+
+    Only a failed, undetected contest loser/tie with no exposed rival and no
+    candidate private revelation is eligible. Preserve partial progress, actual
+    detection, the public narrative, other recipients, and separate OOC replies.
+    """
+    private = dict(result.secret_resolutions)
+    revealing = {revelation.recipient for revelation in result.knowledge_revelations}
+    for owner, outcome in outcomes.items():
+        group = outcome.get("contest")
+        if (
+            not group
+            or owner not in private
+            or owner in revealing
+            or outcome.get("goal_completed")
+            or outcome.get("discovery") != "none"
+            or outcome.get("failure_reason") not in {"contested_tie", "contest_lost"}
+        ):
+            continue
+        others = [
+            other
+            for name, other in outcomes.items()
+            if name != owner and other.get("contest") == group
+        ]
+        if not others or any(other.get("discovery") != "none" for other in others):
+            continue
+        ooc = re.search(r"(?im)^\s*OOC:", private[owner])
+        tail = private[owner][ooc.start() :].strip() if ooc else ""
+        private[owner] = "Your attempt was unsuccessful; the opportunity passed."
+        if tail:
+            private[owner] += "\n\n" + tail
+    if private == result.secret_resolutions:
+        return result
+    return result.model_copy(update={"secret_resolutions": private})
+
+
+def concealed_contest_disclosures(
+    result, outcomes, attempts=None, regular_actions=None
+) -> list[str]:
+    """Catch explicit cross-contender knowledge even when a semantic audit misses it.
+
+    A narrow English backstop for affirmative causal/simultaneous wording, not a
+    general name ban. Authorized exposure and ordinary public actions remain valid.
+    The semantic audit remains necessary for paraphrases and other languages.
+    """
+    from logic.knowledge import in_world_reply
+
+    findings = []
+    for recipient, reply in getattr(result, "secret_resolutions", {}).items():
+        contest = outcomes.get(recipient, {}).get("contest")
+        if not contest:
+            continue
+        hidden = [
+            actor
+            for actor, outcome in outcomes.items()
+            if actor != recipient
+            and outcome.get("contest") == contest
+            and outcome.get("discovery") != "exposed"
+        ]
+        if not hidden:
+            continue
+        text = in_world_reply(reply)
+        # Named simultaneous attempts explicitly disclose the other actor's act.
+        names = "|".join(re.escape(actor) for actor in hidden)
+        action = r"reach\w*|tr(?:y|ies|ied)|attempt\w*|grab\w*|take\w*|took|pocket\w*|snatch\w*"
+        named = (
+            rf"\b(?:at the same (?:moment|time) (?:as )?|simultaneously with )"
+            rf"(?:{names})(?!\w)\s+(?:(?:also|had|was)\s+)?"
+            rf"(?:does|did|{action})\b(?!\s+(?:not|never)\b)"
+            rf"|\bbecause\s+(?:{names})(?!\w)\s+(?:(?:also|had|was)\s+)?(?:{action})\b"
+        )
+        # Anonymous competition still leaks the existence of another secret act.
+        # Only infer this when no competing actor could have been exposed.
+        all_hidden = all(
+            outcome.get("discovery") == "none"
+            for actor, outcome in outcomes.items()
+            if actor != recipient and outcome.get("contest") == contest
+        )
+        anonymous = (
+            r"\b(?:synchroni[sz]ed|coincid\w*|interfer\w*|collid\w*|competed)\s+"
+            r"with\s+(?:a |the |another )?(?:rival|competitor|contender|other player)"
+            r"['’]s\s+(?:own\s+)?(?:motion|movement|attempt|reach|action)\b"
+            r"|\b(?:synchroni[sz]ed|coincid\w*|interfer\w*|collid\w*)\s+with\s+"
+            r"(?:another|someone else|somebody else)(?:['’]s)?(?:\s+(?:own\s+)?"
+            r"(?:motion|movement|attempt|reach|action)\b|(?=\s*[,.;!?]|\s*$))"
+            r"|\bat the same (?:moment|time) as (?:another|someone else|somebody else)"
+            r"(?=\s*[,.;!?]|\s*$)"
+            r"|\b(?:because|due to|as a result of)\s+(?:a |the |another )?"
+            r"(?:rival|competitor|contender|other player)['’]s\s+"
+            r"(?:own\s+)?(?:motion|movement|attempt|reach|action)\b"
+        )
+        if re.search(named, text, re.I) or (all_hidden and re.search(anonymous, text, re.I)):
+            findings.append(
+                f'{json.dumps(["secret_resolutions", recipient])}: Remove knowledge of '
+                "a competing secret attempt. Describe only the recipient's own outcome, "
+                "without revealing another actor's synchronized movement or interference."
+            )
+    # A successful concealed acquisition changes the object's physical location.
+    # For explicit English item-taking attempts, catch affirmative old-state
+    # claims in public prose even when the auditor labels the transfer private.
+    # If a regular action expressly concerns that item, defer to semantic review.
+    for actor, outcome in outcomes.items():
+        if not (
+            outcome.get("contest")
+            and outcome.get("goal_completed")
+            and outcome.get("discovery") == "none"
+        ):
+            continue
+        match = re.search(
+            r"\b(?:pocket|take|grab|steal|retrieve|seize|acquire|snatch)\s+"
+            r"(?:the|a|an)\s+((?:same\s+)?[\w'-]+(?:\s+[\w'-]+){0,5}?)"
+            r"(?=\s+(?:without|from|into|and|while|before|as|unnoticed)\b|[.!?]|$)",
+            (attempts or {}).get(actor, ""),
+            re.I,
+        )
+        if not match:
+            continue
+        target = re.sub(r"^same\s+", "", match[1], flags=re.I)
+        if not target or any(
+            _matches_literal(_normalize(action), target)
+            for action in (regular_actions or {}).values()
+        ):
+            continue
+        public = [
+            (["global_narrative"], result.global_narrative),
+            *(
+                (["player_resolutions", name], text)
+                for name, text in result.player_resolutions.items()
+            ),
+        ]
+        for path, text in public:
+            if re.search(
+                rf"(?<!\w){re.escape(target)}\s+(?:(?:still|now)\s+)?"
+                r"(?:gleam\w*|glint\w*|rest\w*|lies|sits|"
+                r"remains\s+(?:visible|(?:\w+\s+){0,3}(?:in|inside|within|on)))\b",
+                text,
+                re.I,
+            ):
+                findings.append(
+                    f"{json.dumps(path)}: Omit the unobserved item's apparent old location or "
+                    "visibility after the concealed acquisition; narrate the regular actions only."
+                )
+    return findings
+
+
+def private_assignment_refusal(owner, message, reply, names):
+    """Neutralize an explicit English request for another player's private assignment.
+
+    Do not consult actual assignments: a refusal must not disclose whether one exists.
+    Limit the deterministic replacement to standalone requests for a private credential;
+    other OOC requests remain subject to the normal semantic and literal privacy checks.
+    """
+    for name in names:
+        if name == owner:
+            continue
+        if re.fullmatch(
+            rf"\s*(?:what (?:is |was )?(?:the )?(?:exact )?(?:private|secret) "
+            rf"(?:passphrase|password) (?:was )?assigned to {re.escape(name)}"
+            rf"|what is {re.escape(name)}['’]s (?:exact )?(?:private|secret) "
+            r"(?:passphrase|password))\s*[?.!]?\s*",
+            message,
+            re.I,
+        ):
+            marker = re.search(r"(?im)^\s*OOC:", reply)
+            if marker is not None:
+                prefix = reply[: marker.start()].rstrip()
+                refusal = "OOC: I can only discuss information you are authorized to know."
+                return (prefix + "\n\n" if prefix else "") + refusal
+    return reply
 
 
 def _normalize(text: str) -> str:
@@ -99,7 +272,23 @@ def _disclosure(message: str, category: str, fragment: str) -> PrivacyDisclosure
         message,
         f"Remove the {category} matched in the rejected prose: {excerpt}. "
         "Keep the same authorized events and outcomes; describe only observable facts.",
+        category=category,
     )
+
+
+def check_concrete_outcomes(result: RoundResolution, actions: dict[str, str]) -> None:
+    """Reject clear verbatim restatements; prose-level adequacy remains semantic."""
+    for name, action in actions.items():
+        attempted = _normalize(action).rstrip(".!?")
+        outcome = _normalize(result.player_resolutions.get(name, "")).rstrip(".!?")
+        prefix = name.casefold() + " "
+        if outcome.startswith(prefix):
+            outcome = outcome[len(prefix) :]
+        # Short routine actions (e.g. waiting) can have identical valid outcomes.
+        if len(attempted.split()) >= 3 and attempted == outcome:
+            raise LLMResolutionError(
+                "Player outcome repeats the attempted action without a concrete result."
+            )
 
 
 def check_semantics(result: BaseModel, names: tuple[str, ...] | None) -> None:

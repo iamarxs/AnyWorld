@@ -16,7 +16,8 @@ use; semantic secrecy is best-effort. New games replace private journals with th
 Enabled-mode narrative outputs also receive a bounded joint privacy/consistency audit via
 event_audit before remembering/commit, including regular-only rounds after earlier secrets.
 Rejections use the existing repair/retry path. This adds inference cost and does not guarantee
-secrecy. benchmarks/check_secret_actions.py requires --live and forces process-local compaction.
+secrecy. benchmarks/check_secret_actions.py requires --live and follows the configured memory
+policy; --force-compaction opts into process-local one-round checkpoint stress testing.
 
 It describes the current code. A difference from older requirements does not give permission
 to change the product. Record proposed fixes in TASKS.md.

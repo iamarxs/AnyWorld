@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from core.config import settings
 from core.schemas import (
-    AuditVerdict,
+    EvidenceAuditVerdict,
     RoundResolution,
     SecretAdjudication,
     SecretCheck,
@@ -52,7 +52,8 @@ def test_no_roll_is_not_roll_zero_and_unavailable_is_not_automatic_success():
         observers=[],
         identifies_actor=False,
         contest="",
-        theft_victim="",
+        custody="none",
+        custodian="",
     )
     assert secret_outcomes({"Alice": unavailable}, {})["Alice"]["outcome"] == "unavailable"
     with pytest.raises(LLMResolutionError):
@@ -159,8 +160,8 @@ def test_failed_pickpocket_notifies_the_victim_even_above_catastrophic_threshold
         "Bob": [text]
     }
     assert secret_outcomes({"Alice": check}, {"Alice": 96})["Alice"]["discovery"] == "none"
-    with pytest.raises(ValidationError, match="theft victim"):
-        SecretCheck.model_validate({**check.model_dump(), "theft_victim": "Absent owner"})
+    with pytest.raises(ValidationError, match="Individual custody"):
+        SecretCheck.model_validate({**check.model_dump(), "custody": "individual", "custodian": ""})
 
 
 @pytest.mark.parametrize("provider", ["compatible", "openai"])
@@ -242,10 +243,17 @@ def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monk
         def respond(call):
             schema = call["response_format"]
             requests.append(schema)
-            if schema is AuditVerdict:
+            if schema is EvidenceAuditVerdict:
                 if roll == 81:
                     assert "matching anonymous" in call["messages"][-1]["content"]
-                return AuditVerdict(preserved=True, corrections=[])
+                return EvidenceAuditVerdict(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=True,
+                    findings=[],
+                )
             if issubclass(schema, SecretAdjudication):
                 from logic.llm.prompts import SECRET_ADJUDICATION_SYSTEM, SECRET_OUTCOME_RULES
 
@@ -280,7 +288,7 @@ def test_public_projection_uses_audited_facts_and_preserves_regular_actions(monk
         assert manager.history == before
         assert len(requests) == 2
         assert issubclass(requests[0], SecretAdjudication)
-        assert requests[1] is AuditVerdict
+        assert requests[1] is EvidenceAuditVerdict
         public = staged.result.player_resolutions
         assert "receives a yes" in public["Alice"] and "northern route" in public["Bob"]
         assert staged.result.global_narrative == facts.global_narrative
@@ -326,8 +334,15 @@ def test_missing_shared_result_is_repaired_before_commit(monkeypatch):
 
         def respond(call):
             schema = call["response_format"]
-            if schema is AuditVerdict:
-                return AuditVerdict(preserved=True, corrections=[])
+            if schema is EvidenceAuditVerdict:
+                return EvidenceAuditVerdict(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=True,
+                    findings=[],
+                )
             assert issubclass(schema, SecretAdjudication)
             calls.append(call)
             return SecretAdjudication(

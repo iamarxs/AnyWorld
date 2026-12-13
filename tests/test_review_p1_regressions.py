@@ -11,7 +11,8 @@ from openai import LengthFinishReasonError
 from api.server import create_app
 from core.config import settings
 from core.schemas import (
-    AuditVerdict,
+    AuditFinding,
+    EvidenceAuditVerdict,
     ContextSummary,
     DicePlan,
     SecretStartResolution,
@@ -45,8 +46,15 @@ def test_opening_secret_can_reach_authorized_recipient_and_later_reply(
 
     def respond(call):
         schema = call["response_format"]
-        if schema is AuditVerdict:
-            return AuditVerdict(preserved=True, corrections=[])
+        if schema is EvidenceAuditVerdict:
+            return EvidenceAuditVerdict(
+                partial_progress=[],
+                exposure_results=[],
+                discovery_claims=[],
+                regular_results=[],
+                preserved=True,
+                findings=[],
+            )
         if issubclass(schema, SecretStartResolution):
             return schema(
                 global_narrative="Alice and Bob meet at the gate.",
@@ -77,10 +85,15 @@ def test_opening_secret_can_reach_authorized_recipient_and_later_reply(
             RoundActions(actions, {}, {"Alice": "OOC: Remind me."}), {}, set()
         )
         assert "ORCHID" in reply.result.secret_resolutions["Alice"]
-        with pytest.raises(LLMResolutionError, match="private secret"):
-            await manager.stage_resolution(
-                RoundActions(actions, {}, {"Bob": "OOC: What is the password?"}), {}, set()
-            )
+        refused = await manager.stage_resolution(
+            RoundActions(actions, {}, {"Bob": "OOC: What is the password?"}), {}, set()
+        )
+        assert refused.result.secret_resolutions == {
+            "Bob": "OOC: I can only discuss information you are authorized to know."
+        }
+        manager.commit_resolution(refused)
+        assert "ORCHID" not in manager.history[-1]["content"]
+        assert manager.opening_private_messages["Alice"] == private_message
         await manager.close()
 
     asyncio.run(run())
@@ -95,8 +108,22 @@ def test_opening_literal_does_not_bypass_recipient_audit_or_public_guard(monkeyp
 
             def respond(call):
                 schema = call["response_format"]
-                if schema is AuditVerdict:
-                    return AuditVerdict(preserved=False, corrections=["Wrong recipient."])
+                if schema is EvidenceAuditVerdict:
+                    return EvidenceAuditVerdict(
+                        partial_progress=[],
+                        exposure_results=[],
+                        discovery_claims=[],
+                        regular_results=[],
+                        preserved=False,
+                        findings=[
+                            AuditFinding(
+                                field_path=["private_messages", "Bob"],
+                                evidence="Your password is ORCHID.",
+                                violation="Wrong recipient.",
+                                correction="Clear the message.",
+                            )
+                        ],
+                    )
                 return schema(
                     global_narrative="Alice and Bob arrive." + (" ORCHID." if public else ""),
                     player_resolutions={},
@@ -154,8 +181,22 @@ def test_repair_budget_is_rechecked_before_second_candidate(monkeypatch):
     async def run():
         def respond(call):
             schema = call["response_format"]
-            if schema is AuditVerdict:
-                return AuditVerdict(preserved=False, corrections=["Fix the public result."])
+            if schema is EvidenceAuditVerdict:
+                return EvidenceAuditVerdict(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=False,
+                    findings=[
+                        AuditFinding(
+                            field_path=["global_narrative"],
+                            evidence="The gate stays locked.",
+                            violation="Fix the public result.",
+                            correction="The gate opens.",
+                        )
+                    ],
+                )
             return schema(
                 global_narrative="The gate stays locked.",
                 player_resolutions={"Alice": "Alice waits."},
@@ -224,6 +265,8 @@ def test_other_secret_audits_are_budgeted_before_generation(monkeypatch, kind):
 
 
 def test_audit_only_budget_pressure_compacts_before_narrating(monkeypatch):
+    from logic.llm.pipeline_budget import measure_pipeline
+
     monkeypatch.setattr(settings.llm, "max_retries", 0)
 
     async def run():
@@ -236,7 +279,16 @@ def test_audit_only_budget_pressure_compacts_before_narrating(monkeypatch):
                     important_npcs="",
                     unresolved_threads=[],
                 )
-            if schema in (AuditVerdict, SummaryAudit):
+            if schema is EvidenceAuditVerdict:
+                return schema(
+                    partial_progress=[],
+                    exposure_results=[],
+                    discovery_claims=[],
+                    regular_results=[],
+                    preserved=True,
+                    findings=[],
+                )
+            if schema is SummaryAudit:
                 return schema(preserved=True, corrections=[])
             return schema(
                 global_narrative="The gate stays locked.",
@@ -255,7 +307,7 @@ def test_audit_only_budget_pressure_compacts_before_narrating(monkeypatch):
             {
                 "role": "assistant",
                 "content": "The gate is locked. Alice carries a key. "
-                + "Atmospheric description. " * 300,
+                + "Atmospheric description. " * 480,
             },
         ]
         actions = RoundActions({"Alice": "Wait."}, {})
@@ -264,13 +316,38 @@ def test_audit_only_budget_pressure_compacts_before_narrating(monkeypatch):
         count = await manager.budget.input_tokens(
             [*manager._fixed_messages("round"), *manager.history, prompt], schema, "round"
         )
+        # Keep this a budget-boundary test as audit schemas evolve: the compacted
+        # request must fit, the uncompacted primary alone fits, but its audit does not.
+        summary = ContextSummary(
+            world_state="The gate is locked.",
+            player_states={"Alice": "Carries a key."},
+            important_npcs="",
+            unresolved_threads=[],
+        )
+        compacted = [
+            *manager._fixed_messages("round"),
+            {"role": "user", "content": "Durable historical memory:\n" + summary.model_dump_json()},
+            prompt,
+        ]
+        minimum = await measure_pipeline(
+            manager.budget,
+            compacted,
+            schema,
+            "round",
+            manager._audit_reserves(schema, "round"),
+        )
+        while count < minimum + 128:
+            manager.history[-1]["content"] += "Atmospheric description. " * 100
+            count = await manager.budget.input_tokens(
+                [*manager._fixed_messages("round"), *manager.history, prompt], schema, "round"
+            )
         manager.context_window_size = (
             count + manager.budget.request_output_limit("round") + settings.llm.token_safety_margin
         )
         prepared = await manager.stage_resolution(actions, {}, set())
         assert issubclass(client.calls[0]["response_format"], ContextSummary)
         assert client.calls[1]["response_format"] is SummaryAudit
-        assert client.calls[-1]["response_format"] is AuditVerdict
+        assert client.calls[-1]["response_format"] is EvidenceAuditVerdict
         assert manager.memory is None  # no publication before the game commits
         manager.commit_resolution(prepared)
         assert "Carries a key." in manager.memory["content"]

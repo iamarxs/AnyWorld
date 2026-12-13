@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
+from dataclasses import asdict
 from time import perf_counter
 from functools import partial
 from typing import Any
@@ -27,7 +29,8 @@ from core.schemas import (
     SecretAdjudication,
     SecretStartResolution,
     SecretDicePlan,
-    AuditVerdict,
+    EvidenceAuditVerdict,
+    PlanningAuditVerdict,
     ScenarioTitle,
     StructuredChanceRule,
 )
@@ -42,11 +45,21 @@ from logic.dice import (
 from logic.presentation import name_resolution, strip_empty_discovery_status
 from logic.debug_log import RawResponseLogger, set_debug_round_number
 from logic.llm import auditing, prompts, provider, compaction
+from logic.llm.evidence_audit import (
+    audit_candidate,
+    planning_grounding_context,
+    recheck_tail,
+    RECHECK_FEEDBACK_BYTES,
+)
 from logic.llm.errors import (
     LLMBackendUnavailableError,
     LLMOutputTruncatedError,
     LLMResolutionError,
     LLMRepairError,
+    PrivacyDisclosureError,
+    SecretNarrativeRejectedError,
+    SecretPlanRejectedError,
+    InconclusiveAuditError,
 )
 from logic.llm.response_schemas import participant_schema
 from logic.llm.request_kind import RequestKind
@@ -54,13 +67,25 @@ from logic.llm.tokenization import TokenBudget
 from logic.llm.pipeline_budget import AuditReserve, measure_pipeline
 from logic.llm.validation import (
     check_semantics,
+    check_concrete_outcomes,
     check_public_output,
+    private_assignment_refusal,
+    neutral_concealed_contest_failures,
     normalize_hidden_roll_sources,
     matched_event_effect_fragments,
     references_revealed_effect,
 )
 from logic.models import PreparedResolution, RoundActions
 from logic.secret_actions import secret_outcomes, discovery_entries
+from logic.knowledge import (
+    KnowledgeFact,
+    ledger_message,
+    prune_stale_revelations,
+    reconcile_revelation_evidence,
+    revelation_facts,
+    extend_ledger,
+    opening_facts,
+)
 
 # Keep the existing public imports available to callers.
 __all__ = [
@@ -83,12 +108,19 @@ class LLMContextManager:
     context intact.
     """
 
-    def __init__(self, client: AsyncOpenAI | None = None) -> None:
+    def __init__(
+        self,
+        client: AsyncOpenAI | None = None,
+        *,
+        diagnostic_sink: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         """Initialize the manager with an optional client and configured context."""
         self.client = (
             client.with_options(max_retries=0) if isinstance(client, AsyncOpenAI) else client
         )
         self._debug_logger: RawResponseLogger | None = None
+        # Optional local benchmark-only structured diagnostics; never public events.
+        self._diagnostic_sink = diagnostic_sink
         self.budget = TokenBudget()
         self._retained_measurement = None
         self.system_prompt = {"role": "system", "content": settings.llm.system_prompt}
@@ -102,6 +134,7 @@ class LLMContextManager:
         self._private_effect_fragments: dict[str, frozenset[str]] = {}
         self.secret_actions_enabled = False
         self.opening_private_messages: dict[str, str] = {}
+        self.knowledge_ledger: tuple[KnowledgeFact, ...] = ()
         self.chance_rule_interpretation: ChanceRuleInterpretation | None = None
         self._chance_rule_prepared = False
         self._known_player_names: list[str] = []
@@ -168,6 +201,7 @@ class LLMContextManager:
         self.genesis_state = self._genesis_message(scenario, guidance)
         self.history.clear()
         self.opening_private_messages.clear()
+        self.knowledge_ledger = ()
         self._memory_revision += 1
         self._retained_measurement = None
         self.budget.clear_caches()
@@ -228,6 +262,7 @@ class LLMContextManager:
         memory, history, names = self.memory, list(self.history), list(self._known_player_names)
         revealed = self._revealed_effect_fragments
         private_revealed = self._private_effect_fragments.copy()
+        ledger = self.knowledge_ledger
         revision = self._memory_revision
         try:
             result = await generate()
@@ -239,11 +274,13 @@ class LLMContextManager:
                 revision,
                 self._revealed_effect_fragments,
                 tuple(self._private_effect_fragments.items()),
+                self.knowledge_ledger,
             )
         finally:
             self.memory, self.history, self._known_player_names = memory, history, names
             self._revealed_effect_fragments = revealed
             self._private_effect_fragments = private_revealed
+            self.knowledge_ledger = ledger
 
     async def stage_start_state(self, player_names: list[str]) -> PreparedResolution:
         return await self._stage(lambda: self.generate_start_state(player_names))
@@ -272,6 +309,7 @@ class LLMContextManager:
         self._known_player_names = list(prepared.names)
         self._revealed_effect_fragments = prepared.revealed_effect_fragments
         self._private_effect_fragments = dict(prepared.private_effect_fragments)
+        self.knowledge_ledger = prepared.knowledge_ledger
         if isinstance(prepared.result, SecretStartResolution):
             self.opening_private_messages = {
                 name: message
@@ -423,6 +461,8 @@ class LLMContextManager:
             ),
             secret_rolls=getattr(round_buffer, "secret_dice", {}),
             secret_contract=contract,
+            secret_attempts=getattr(round_buffer, "secret_attempts", {}),
+            regular_actions=round_buffer,
         )
 
     def _build_round_request(
@@ -473,6 +513,9 @@ class LLMContextManager:
                     name
                     for name, outcome in outcomes.items()
                     if outcome["discovery"] == "optional_hint"
+                ),
+                revelation_ids=tuple(
+                    fact.fact_id for fact in self.knowledge_ledger if fact.recipient
                 ),
             )
         if kind == RequestKind.DICE:
@@ -532,6 +575,11 @@ class LLMContextManager:
         return [
             system,
             *([genesis] if genesis else []),
+            *(
+                [ledger_message(self.knowledge_ledger)]
+                if self.knowledge_ledger and kind not in {RequestKind.TITLE, RequestKind.INITIAL}
+                else []
+            ),
             *(
                 [self.memory]
                 if self.memory and kind not in {RequestKind.TITLE, RequestKind.INITIAL}
@@ -678,9 +726,14 @@ class LLMContextManager:
                                 ),
                             },
                             {"role": "user", "content": prompts.SECRET_PLAN_AUDIT},
+                            *(recheck_tail(True) if settings.llm.max_retries > 0 else []),
                         ],
                         include_primary=True,
                         include_candidate=True,
+                        schema=PlanningAuditVerdict,
+                        extra_input_tokens=(
+                            RECHECK_FEEDBACK_BYTES if settings.llm.max_retries > 0 else 0
+                        ),
                     )
                 )
         if not issubclass(schema, RoundResolution):
@@ -694,18 +747,17 @@ class LLMContextManager:
             if settings.llm.max_retries > 0:
                 # An inconclusive verdict is canonicalized to this exact record
                 # before rechecking, rather than retaining arbitrary filler text.
-                audit_messages.extend(
-                    [
-                        {
-                            "role": "assistant",
-                            "content": AuditVerdict(
-                                preserved=False, corrections=[]
-                            ).model_dump_json(),
-                        },
-                        {"role": "user", "content": prompts.AUDIT_RECHECK_INSTRUCTION},
-                    ]
+                audit_messages.extend(recheck_tail())
+            audits.append(
+                AuditReserve(
+                    "event_audit",
+                    audit_messages,
+                    True,
+                    True,
+                    EvidenceAuditVerdict,
+                    RECHECK_FEEDBACK_BYTES if settings.llm.max_retries > 0 else 0,
                 )
-            audits.append(AuditReserve("event_audit", audit_messages, True, True))
+            )
         historical_effect = (
             self._structured_chance_rule.effect
             if self._structured_chance_rule is not None
@@ -738,6 +790,8 @@ class LLMContextManager:
         private_rolls: dict[str, int] | None = None,
         secret_rolls: dict[str, int] | None = None,
         secret_contract: dict[str, dict] | None = None,
+        secret_attempts: dict[str, str] | None = None,
+        regular_actions: dict[str, str] | None = None,
         public_rolls: dict[str, int] | None = None,
         private_events: list[ChanceEventResult] | None = None,
         chance_decision: ChanceRuleDecision | None = None,
@@ -790,8 +844,15 @@ class LLMContextManager:
             prompt,
         ]
         base_length = len(messages)
+        patched_plan = None
+        observer_baseline = None
+        advisory_fallback = None
         for repair in range(settings.llm.max_retries + 1):
             if audits and not self.budget.fits(await measure(messages, schema, kind), kind):
+                if advisory_fallback is not None:
+                    result, secret_candidate, revelations, response_text = advisory_fallback
+                    self._record_diagnostic("quality_fallback", kind, repair, reason="budget")
+                    break
                 if repair and include_history and self.history:
                     # Keep the actual repair messages and reserve their downstream
                     # audits while compacting older committed history, not the candidate.
@@ -816,9 +877,19 @@ class LLMContextManager:
                         "no result committed."
                     )
             result = None
+            secret_candidate = None
+            revelations = []
+            quality_notes = []
+            quality_metadata = []
+            quality_retry_requested = False
             try:
-                result = await self._parse(messages, schema, kind, repair_attempt=repair)
+                if patched_plan is not None:
+                    result, patched_plan = patched_plan, None
+                else:
+                    result = await self._parse(messages, schema, kind, repair_attempt=repair)
                 response_text = getattr(result, "_provider_response_text", None)
+                if isinstance(result, SecretAdjudication):
+                    secret_candidate = result
                 if isinstance(result, DicePlan):
                     # A stray privacy label cannot create a roll the planner declined.
                     # Reject unknown names before filtering declined checks.
@@ -845,21 +916,39 @@ class LLMContextManager:
                     )
                     check_semantics(result, expected_names)
                     if isinstance(result, SecretDicePlan):
-                        verdict = await self._parse(
+                        verdict = await audit_candidate(
+                            self._parse,
                             [
                                 *messages,
                                 {"role": "assistant", "content": result.model_dump_json()},
                                 {"role": "user", "content": prompts.SECRET_PLAN_AUDIT},
                             ],
-                            AuditVerdict,
+                            result,
                             "dice_audit",
                             repair_attempt=repair,
+                            planning=True,
+                            observer_baseline=observer_baseline,
+                            grounding_context=planning_grounding_context(
+                                self._scenario_text,
+                                self._guidance_for_kind(RequestKind.INITIAL),
+                                (planning_input or {}).get("current_state", ""),
+                                self.memory,
+                                self.history,
+                                self.knowledge_ledger,
+                            ),
+                            secret_attempts=getattr(
+                                (planning_input or {}).get("actions"), "secret_attempts", {}
+                            ),
                         )
-                        if not verdict.accepted:
-                            raise LLMResolutionError(
-                                "Secret plan contradicts established circumstances: "
-                                + "; ".join(verdict.actionable_corrections)
+                        if verdict.advisories:
+                            self._record_diagnostic(
+                                "planning_advisory", kind, repair, messages=list(verdict.advisories)
                             )
+                        if not verdict.accepted:
+                            if observer_baseline is None:
+                                observer_baseline = result
+                            patched_plan = verdict.patched_plan
+                            raise SecretPlanRejectedError(list(verdict.corrections))
                 if isinstance(result, ScenarioTitle):
                     public_title = RoundResolution(
                         global_narrative=result.title, player_resolutions={}
@@ -874,11 +963,70 @@ class LLMContextManager:
                     )
                 if isinstance(result, RoundResolution):
                     result = self._normalize_narrative(result, schema)
+                    if isinstance(result, SecretAdjudication):
+                        if settings.llm.provider == "compatible" or (
+                            (self._scenario_text or "").startswith("Game language: English.")
+                        ):
+                            neutral = neutral_concealed_contest_failures(
+                                result, secret_contract or {}
+                            )
+                            if neutral is not result:
+                                result = self._revalidate_result(neutral, schema)
+                                self._record_diagnostic(
+                                    "concealed_contest_failure_normalized", kind, repair
+                                )
+                        secret_candidate = result
+                    if advisory_fallback is not None:
+                        approved = advisory_fallback[1] or advisory_fallback[0]
+                        if any(
+                            getattr(result, field, None) != getattr(approved, field, None)
+                            for field in (
+                                "secret_resolutions",
+                                "discoveries",
+                                "knowledge_revelations",
+                                "private_messages",
+                            )
+                        ):
+                            raise LLMResolutionError(
+                                "Optional quality repair changed an approved private field."
+                            )
                     check_semantics(result, expected_names)
+                    if regular_actions is not None:
+                        try:
+                            check_concrete_outcomes(result, regular_actions)
+                        except LLMResolutionError as exc:
+                            if narrative_audit is None:
+                                raise
+                            quality_notes.append(str(exc))
                     discovery_public = None
                     if isinstance(result, SecretAdjudication):
                         entries = discovery_entries(
                             result.discoveries, secret_contract or {}, expected_names or ()
+                        )
+                        pruned = prune_stale_revelations(
+                            self.knowledge_ledger,
+                            result,
+                            expected_names or (),
+                            secret_attempts or {},
+                        )
+                        if pruned is not result:
+                            self._record_diagnostic(
+                                "stale_revelations_pruned",
+                                kind,
+                                repair,
+                                count=len(result.knowledge_revelations)
+                                - len(pruned.knowledge_revelations),
+                            )
+                            result = secret_candidate = pruned
+                        reconciled = reconcile_revelation_evidence(result)
+                        if reconciled is not result:
+                            result = secret_candidate = reconciled
+                            self._record_diagnostic("revelation_evidence_reconciled", kind, repair)
+                        revelations = revelation_facts(
+                            self.knowledge_ledger,
+                            result,
+                            expected_names or (),
+                            secret_attempts or {},
                         )
                         discovery_public = result.model_copy(
                             update={
@@ -928,24 +1076,71 @@ class LLMContextManager:
                         current_public_fragments = matched_event_effect_fragments(
                             discovery_public or result, self._structured_chance_rule, private_events
                         )
+                        safe_replies = dict(result.secret_resolutions)
+                        ooc_only = set(getattr(regular_actions, "ooc_messages", {})) - set(
+                            secret_attempts or {}
+                        )
                         for owner, reply in result.secret_resolutions.items():
-                            check_public_output(
-                                RoundResolution(
-                                    global_narrative="", player_resolutions={owner: reply}
-                                ),
-                                checks,
-                                self.private_guidance,
-                                public_rolls,
-                                private_events,
-                                chance_rule=self._structured_chance_rule,
-                                revealed_effect_fragments=self._revealed_effect_fragments
-                                | current_public_fragments
-                                | self._private_effect_fragments.get(owner, frozenset()),
-                                recipient=owner,
-                                authorized_private_message=self.opening_private_messages.get(
-                                    owner, ""
-                                ),
+
+                            def validate_reply(text):
+                                check_public_output(
+                                    RoundResolution(
+                                        global_narrative="", player_resolutions={owner: text}
+                                    ),
+                                    checks,
+                                    self.private_guidance,
+                                    public_rolls,
+                                    private_events,
+                                    chance_rule=self._structured_chance_rule,
+                                    revealed_effect_fragments=self._revealed_effect_fragments
+                                    | current_public_fragments
+                                    | self._private_effect_fragments.get(owner, frozenset()),
+                                    recipient=owner,
+                                    authorized_private_message=self.opening_private_messages.get(
+                                        owner, ""
+                                    ),
+                                )
+
+                            if isinstance(result, SecretAdjudication):
+                                safe_reply = private_assignment_refusal(
+                                    owner,
+                                    getattr(regular_actions, "ooc_messages", {}).get(owner, ""),
+                                    reply,
+                                    expected_names or (),
+                                )
+                                if safe_reply != reply:
+                                    safe_replies[owner] = reply = safe_reply
+                                    self._record_diagnostic("private_ooc_refusal", kind, repair)
+                            try:
+                                validate_reply(reply)
+                            except PrivacyDisclosureError as exc:
+                                if (
+                                    not isinstance(result, SecretAdjudication)
+                                    or exc.category != "named private literal"
+                                    or owner not in ooc_only
+                                    or not reply.lstrip().casefold().startswith("ooc:")
+                                ):
+                                    raise
+                                # No in-world secret attempt belongs to this reply.
+                                # Replace it entirely rather than exposing a masked
+                                # secret or trying to retain ambiguous prose.
+                                refusal = (
+                                    "OOC: I can only discuss information "
+                                    "you are authorized to know."
+                                )
+                                validate_reply(refusal)
+                                safe_replies[owner] = refusal
+                                self._record_diagnostic("private_ooc_refusal", kind, repair)
+                        if safe_replies != result.secret_resolutions:
+                            result = self._revalidate_result(
+                                result.model_copy(update={"secret_resolutions": safe_replies}),
+                                schema,
                             )
+                            secret_candidate = result
+                            discovery_public = discovery_public.model_copy(
+                                update={"secret_resolutions": safe_replies}
+                            )
+                            check_semantics(result, expected_names)
                     if narrative_audit is not None:
                         audit_messages = [
                             *messages,
@@ -955,44 +1150,23 @@ class LLMContextManager:
                                 "content": narrative_audit,
                             },
                         ]
-                        audit = await self._parse(
+                        audit = await audit_candidate(
+                            self._parse,
                             audit_messages,
-                            AuditVerdict,
+                            result,
                             "event_audit",
                             repair_attempt=repair,
+                            planning=False,
+                            secret_contract=secret_contract,
+                            secret_attempts=secret_attempts,
+                            regular_actions=regular_actions,
                         )
-                        if (
-                            not audit.preserved
-                            and not audit.actionable_corrections
-                            and settings.llm.max_retries > 0
-                        ):
-                            # A negative verdict without a finding is inconclusive, not approval.
-                            # Clarify it once without regenerating the candidate narrative.
-                            logger.info("Rechecking inconclusive secret narrative audit")
-                            audit = await self._parse(
-                                [
-                                    *audit_messages,
-                                    {
-                                        "role": "assistant",
-                                        "content": AuditVerdict(
-                                            preserved=False, corrections=[]
-                                        ).model_dump_json(),
-                                    },
-                                    {
-                                        "role": "user",
-                                        "content": prompts.AUDIT_RECHECK_INSTRUCTION,
-                                    },
-                                ],
-                                AuditVerdict,
-                                "event_audit",
-                                repair_attempt=max(1, repair),
-                            )
                         if not audit.accepted:
-                            raise LLMResolutionError(
-                                "Secret outcome privacy/consistency audit rejected output "
-                                f"(preserved={audit.preserved}): "
-                                + "; ".join(audit.actionable_corrections)
+                            raise SecretNarrativeRejectedError(
+                                audit.preserved, list(audit.corrections)
                             )
+                        quality_notes.extend(audit.advisories)
+                        quality_metadata.extend(audit.quality_metadata)
                     if isinstance(result, SecretAdjudication):
                         result = SecretRoundResolution(
                             global_narrative=result.global_narrative,
@@ -1025,8 +1199,51 @@ class LLMContextManager:
                             repair_attempt=repair,
                             historical_effect=self._structured_chance_rule.effect,
                         )
+                if quality_metadata:
+                    self._record_diagnostic(
+                        "quality_assessment_advisory", kind, repair, messages=quality_metadata
+                    )
+                if quality_notes:
+                    self._record_diagnostic(
+                        "quality_advisory", kind, repair, messages=quality_notes
+                    )
+                    if repair < settings.llm.max_retries and advisory_fallback is None:
+                        # All hard checks (including chance audit) have passed. A quality-only
+                        # repair cannot replace this candidate with an unsafe one.
+                        advisory_fallback = (result, secret_candidate, revelations, response_text)
+                        quality_retry_requested = True
+                        raise SecretNarrativeRejectedError(True, quality_notes)
+                if advisory_fallback is not None and (quality_notes or quality_metadata):
+                    # The optional rewrite has not demonstrated an improvement.
+                    # Prefer the original hard-approved candidate.
+                    result, secret_candidate, revelations, response_text = advisory_fallback
+                    self._record_diagnostic(
+                        "quality_fallback", kind, repair, reason="quality_not_verified"
+                    )
                 break
             except LLMResolutionError as exc:
+                diagnostic = (
+                    "quality_repair"
+                    if quality_retry_requested
+                    else (
+                        "quality_revision_rejected" if advisory_fallback is not None else "rejected"
+                    )
+                )
+                self._record_diagnostic(
+                    diagnostic,
+                    kind,
+                    repair,
+                    error=type(exc).__name__,
+                    message=str(exc),
+                )
+                if advisory_fallback is not None and not quality_retry_requested:
+                    result, secret_candidate, revelations, response_text = advisory_fallback
+                    self._record_diagnostic(
+                        "quality_fallback", kind, repair, reason=type(exc).__name__
+                    )
+                    break
+                if isinstance(exc, InconclusiveAuditError):
+                    raise
                 # Transport failures have already exhausted their provider retry
                 # budget. A semantic repair cannot fix an unavailable provider.
                 if isinstance(exc.__cause__, OpenAIError) and not isinstance(
@@ -1044,13 +1261,55 @@ class LLMContextManager:
                     )
                 if repair == settings.llm.max_retries:
                     raise
-                if kind == "dice" and isinstance(exc, LLMOutputTruncatedError):
+                if patched_plan is not None:
+                    self._record_diagnostic(
+                        "plan_patch", kind, repair, result=patched_plan.model_dump()
+                    )
+                    continue
+                field_repair = False
+                if secret_candidate is not None or quality_retry_requested:
+                    field_repair = True
+                    corrections = (
+                        exc.corrections
+                        if isinstance(exc, SecretNarrativeRejectedError)
+                        else [
+                            str(exc)
+                            + (" " + exc.repair_hint if isinstance(exc, LLMRepairError) else "")
+                        ]
+                    )
+                    repair_instruction = prompts.secret_round_repair_instruction(
+                        secret_contract or {}, corrections
+                    )
+                    if quality_retry_requested:
+                        repair_instruction += (
+                            " This is an optional public narrative-quality revision only. "
+                            "Copy secret_resolutions, discoveries, knowledge_revelations and "
+                            "private_messages exactly when present. Preserve accepted facts, "
+                            "public observations and outcomes; only clarify the cited public prose."
+                        )
+                elif isinstance(exc, SecretPlanRejectedError):
+                    field_repair = True
+                    repair_instruction = prompts.secret_plan_repair_instruction(exc.corrections)
+                elif kind == "dice" and isinstance(exc, LLMOutputTruncatedError):
                     repair_instruction = (
                         "The previous dice response reached its output limit before returning "
                         "complete JSON. Reasoning is disabled for this request. Make a direct, "
                         "minimal classification and return only compact JSON; omit explanations. "
                         "Include every required player and chance-rule key. All-false action rolls "
                         "are valid, and hidden_rolls may list only names with a true roll."
+                    )
+                elif (
+                    kind == "dice"
+                    and issubclass(schema, SecretDicePlan)
+                    and isinstance(exc, LLMRepairError)
+                ):
+                    repair_instruction = (
+                        "Return a complete dice plan. Reassess each attempt against its exact "
+                        "target. Do not invent obstacles to fill missing fields. "
+                        "Use mode=automatic_success for unobstructed attempts: empty "
+                        "obstacle, failure_cost, contest, observers, "
+                        "and identifies_actor=false. Preserve supported rolls and contests. "
+                        "Only actual opposition, hazards or competition require checks."
                     )
                 else:
                     repair_instruction = (
@@ -1065,25 +1324,41 @@ class LLMContextManager:
                 if kind in {RequestKind.TITLE, RequestKind.INITIAL}:
                     repair_instruction += (
                         " Base setup only on the supplied premise and freeform guidance. "
-                        "Do not introduce future chance events before play begins."
+                        "Do not introduce future chance events before play begins. "
+                        "Keep conditional risks conditional; no player has submitted an action. "
+                        "Preserve established positions, access, inventory and observation limits."
                     )
+                repair_candidate = secret_candidate or result
+                if isinstance(repair_candidate, DicePlan):
+                    # Chance events were supplied by Python, not by the planner.
+                    repair_candidate = repair_candidate.model_copy(update={"chance_events": []})
                 messages = [
                     *messages,
                     *(
-                        [{"role": "assistant", "content": result.model_dump_json()}]
-                        if isinstance(result, (DicePlan, SecretAdjudication))
+                        [
+                            {
+                                "role": "assistant",
+                                "content": repair_candidate.model_dump_json(),
+                            }
+                        ]
+                        if secret_candidate is not None
+                        or quality_retry_requested
+                        or isinstance(result, DicePlan)
                         else []
                     ),
                     {
                         "role": "user",
                         "content": (
                             repair_instruction
-                            + " Validation issue: "
-                            + str(exc)
+                            + (" Validation issue: " + str(exc) if not field_repair else "")
                             + (
                                 " " + exc.repair_hint
                                 if isinstance(exc, LLMRepairError)
-                                and kind not in {RequestKind.TITLE, RequestKind.INITIAL}
+                                and not field_repair
+                                and (
+                                    kind not in {RequestKind.TITLE, RequestKind.INITIAL}
+                                    or isinstance(exc.__cause__, ValidationError)
+                                )
                                 else ""
                             )
                             + " Required player keys: "
@@ -1093,6 +1368,19 @@ class LLMContextManager:
                 ]
         if remember:
             names = opening_names if opening_names is not None else expected_names
+            if isinstance(result, SecretStartResolution):
+                self.knowledge_ledger = opening_facts(
+                    self.knowledge_ledger, result.private_messages
+                )
+            if secret_candidate is not None:
+                self.knowledge_ledger = extend_ledger(
+                    self.knowledge_ledger,
+                    secret_candidate,
+                    secret_attempts or {},
+                    secret_contract or {},
+                    self.usage_round,
+                    revelations,
+                )
             self._commit_history(
                 result, schema, history_prompt or prompt, response_text, names or ()
             )
@@ -1195,6 +1483,7 @@ class LLMContextManager:
             "durable_memory": self.memory,
             "recent_history": list(self.history),
             "known_player_names": list(self._known_player_names),
+            "knowledge_ledger": [asdict(fact) for fact in self.knowledge_ledger],
             "chance_rule_interpretation": (
                 self.chance_rule_interpretation.model_dump()
                 if self.chance_rule_interpretation is not None
@@ -1258,7 +1547,24 @@ class LLMContextManager:
         }
 
     async def _parse(self, messages, schema, kind, repair_attempt=0):
-        return await provider.execute(self, messages, schema, kind, repair_attempt)
+        try:
+            result = await provider.execute(self, messages, schema, kind, repair_attempt)
+        except LLMResolutionError as exc:
+            self._record_diagnostic(
+                "parse_failure", kind, repair_attempt, error=type(exc).__name__, message=str(exc)
+            )
+            raise
+        if self._diagnostic_sink is not None:
+            self._record_diagnostic(
+                "parsed", kind, repair_attempt, schema=schema.__name__, result=result.model_dump()
+            )
+        return result
+
+    def _record_diagnostic(self, event: str, kind: str, repair_attempt: int, **details) -> None:
+        if self._diagnostic_sink is not None:
+            self._diagnostic_sink(
+                {"event": event, "kind": str(kind), "repair_attempt": repair_attempt, **details}
+            )
 
     async def _parse_attempt(self, messages, schema, kind, count, attempt, repair_attempt=0):
         return await provider.attempt(self, messages, schema, kind, count, attempt, repair_attempt)
