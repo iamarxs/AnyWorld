@@ -87,7 +87,11 @@ function rememberedIdentity(name) {
 }
 
 async function passwordDigest(password, identity = clientSession.clientId) {
-    const bytes = new TextEncoder().encode(password + identity);
-    const digest = await window.crypto.subtle.digest("SHA-256", bytes);
+    const encoder = new TextEncoder();
+    const key = await window.crypto.subtle.importKey(
+        "raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+    const digest = await window.crypto.subtle.deriveBits({
+        name: "PBKDF2", hash: "SHA-256", salt: encoder.encode(identity), iterations: 600000,
+    }, key, 256);
     return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

@@ -23,6 +23,8 @@ function validScenario(entry) {
 }
 
 function currentScenario(name) {
+    // Public scenario option: this boolean enables a game mode; it contains no secret action.
+    // Only the explicitly whitelisted scenario form fields belong in a saved scenario.
     return { name, secretActionsEnabled: elements.secretActionsEnabled.checked,
         fields: Object.fromEntries(scenarioFields.map((field) =>
         [field, elements[field].value])) };

@@ -1,5 +1,6 @@
 """Authentication, scenario creation, chat, and lobby transitions."""
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from logic.engine import GameEngine
 
 LOGGER = logging.getLogger(__name__)
+AUTH_PBKDF2_ITERATIONS = 600_000
 CURRENT_OWNER: ContextVar[Callable[[], bool]] = ContextVar("socket_owner", default=lambda: True)
 
 
@@ -126,7 +128,31 @@ class LobbyMixin:
         name = clean_text(data.get("name"), "name", 40)
         digest = clean_text(data.get("password_digest"), "password_digest", 64)
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            raise ValueError("'password_digest' must be a lowercase SHA-256 digest")
+            raise ValueError("'password_digest' must be a lowercase 256-bit hexadecimal proof")
+        # Snapshot the expected role before performing expensive password derivation.
+        # Recheck the role, password and reconnect proof under the state lock before
+        # promotion: a concurrent join/new game must not authorize a stale result.
+        initial_player = self.players.get(client_id)
+        if initial_player is not None and not self.reconnect_proof_matches(
+            client_id, data.get("reconnect_token")
+        ):
+            raise ValueError("Invalid reconnect token for this session.")
+        if initial_player is None and self.state not in {
+            GameState.AWAITING_HOST,
+            GameState.AWAITING_PLAYERS,
+        }:
+            raise ValueError("The game is not accepting new players.")
+        host = (
+            initial_player.is_host
+            if initial_player is not None
+            else self.state is GameState.AWAITING_HOST
+        )
+        initial_password = (
+            settings.server.host_password if host else settings.server.player_password
+        )
+        verified = await asyncio.to_thread(
+            self._password_matches, digest, initial_password, client_id
+        )
         directive = None
         actions = None
         async with self.lock:
@@ -139,15 +165,15 @@ class LobbyMixin:
                     if existing.is_host
                     else (settings.server.player_password)
                 )
-                if not self._password_matches(digest, expected, client_id):
+                if not verified or initial_password != expected:
                     raise ValueError("Invalid password for this session.")
             elif self.state is GameState.AWAITING_HOST:
-                if not self._password_matches(digest, settings.server.host_password, client_id):
+                if not verified or initial_password != settings.server.host_password:
                     raise ValueError("The host must join first with the host password.")
             else:
                 if self.state is not GameState.AWAITING_PLAYERS:
                     raise ValueError("The game is not accepting new players.")
-                if not self._password_matches(digest, settings.server.player_password, client_id):
+                if not verified or initial_password != settings.server.player_password:
                     raise ValueError("Invalid player password.")
                 if len(self.players) >= settings.server.max_players:
                     raise ValueError("Server is at maximum capacity.")
@@ -202,7 +228,13 @@ class LobbyMixin:
         """Return whether a digest matches the password bound to a client."""
         if not password:
             return False
-        expected = hashlib.sha256(f"{password}{client_id}".encode()).hexdigest()
+        expected = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            client_id.encode("utf-8"),
+            AUTH_PBKDF2_ITERATIONS,
+            dklen=32,
+        ).hex()
         return hmac.compare_digest(digest, expected)
 
     def reconnect_proof_matches(self: "GameEngine", client_id: str, token: object) -> bool:

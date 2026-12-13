@@ -16,8 +16,10 @@ from support import FakeSender, FakeResolver
 
 
 def password_digest(password: str, client_id: str) -> str:
-    """Compute the SHA-256 digest for a password and client id."""
-    return hashlib.sha256(f"{password}{client_id}".encode()).hexdigest()
+    """Compute the PBKDF2 proof for a password and client id."""
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), client_id.encode(), 600_000, dklen=32
+    ).hex()
 
 
 def payload(event_type: str, **data: object) -> ClientPayload:
@@ -292,6 +294,16 @@ def test_raw_password_is_rejected(tmp_path: Path) -> None:
         assert not engine.players
 
     asyncio.run(run())
+
+
+def test_password_proof_uses_pbkdf2_and_rejects_legacy_digest():
+    """Use a fixed public test vector; the previous fast hash must not authenticate."""
+    expected = "3e3716d2c32adaf086c44f06a3e02b125332363a5112799bd45878d2de55e9fc"
+    legacy = "f1f0d650a3bdb6e9a75ff2c04aab744f54d1493a2879deaa30600fa9eaf47798"
+    assert password_digest("example-password", "example-client") == expected
+    assert GameEngine._password_matches(expected, "example-password", "example-client")
+    assert not GameEngine._password_matches(legacy, "example-password", "example-client")
+    assert not GameEngine._password_matches(expected, "example-password", "another-client")
 
 
 def test_chat_remains_available_outside_turns(tmp_path: Path) -> None:

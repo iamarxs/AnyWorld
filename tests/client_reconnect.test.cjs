@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { readFileSync } = require("node:fs");
-const { randomUUID, createHash, webcrypto } = require("node:crypto");
+const { randomUUID, pbkdf2Sync, webcrypto } = require("node:crypto");
 const vm = require("node:vm");
 const path = require("node:path");
 
@@ -557,7 +557,7 @@ test("recovery binds a newly entered password to the original client ID", async 
     socket.open();
     const id = socket.url.split("/").at(-1);
     assert.equal(socket.sent[0].data.password_digest,
-        createHash("sha256").update("wrong-password" + id).digest("hex"));
+        pbkdf2Sync("wrong-password", id, 600000, 32, "sha256").toString("hex"));
     socket.receive("error", { msg: "Invalid password for this session." });
     assert.equal(next.node("login-modal").hidden, false);
     assert.equal(next.node("chat-input").disabled, true);
@@ -823,6 +823,9 @@ test("named scenarios round-trip every field across tabs without sending private
         "chance-effect": "The ceiling falls", "chance-scope": "per_player",
     };
     for (const [id, value] of Object.entries(fields)) tab.node(id).value = value;
+    tab.node("secret-actions-enabled").checked = true;
+    tab.node("password-input").value = "not-a-scenario-password";
+    tab.node("secret-action-input").value = "not-a-scenario-action";
     const name = "<img src=x onerror=alert(1)>";
     tab.node("scenario-save-name").value = name;
     tab.node("save-scenario").listeners.click();
@@ -834,6 +837,12 @@ test("named scenarios round-trip every field across tabs without sending private
     assert.equal(reopened.node("load-scenario").disabled, false);
     reopened.node("load-scenario").listeners.click();
     for (const [id, value] of Object.entries(fields)) assert.equal(reopened.node(id).value, value);
+    const saved = JSON.parse(local.getItem("artificialDungeonScenarios"))[0];
+    assert.equal(saved.secretActionsEnabled, true);
+    assert.equal(reopened.node("secret-actions-enabled").checked, true);
+    assert.deepEqual(Object.keys(saved).sort(), ["fields", "name", "secretActionsEnabled"]);
+    assert.ok(!JSON.stringify(saved).includes("not-a-scenario-password"));
+    assert.ok(!JSON.stringify(saved).includes("not-a-scenario-action"));
     // Saving a draft does not require a valid chance rule. Loading replaces empty fields too.
     for (const percentage of ["", "100"]) {
         reopened.node("chance-percent").value = percentage;

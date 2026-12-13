@@ -91,8 +91,9 @@ to change the product. Record proposed fixes in TASKS.md.
   uncertain; they are not rejected solely because the requested target seems impossible.
   No generation occurs just because a player joins.
 - Client envelope: event_type plus object data. Events: auth, chat, action, scenario_init,
-  start_game, end_game, new_game, retry_round, journal_request. Auth sends name and SHA-256 password_digest
-  of password + client ID. Reauthentication additionally requires the private reconnect_token from auth_ok,
+  start_game, end_game, new_game, retry_round, journal_request. Auth sends name and a 256-bit
+  PBKDF2-HMAC-SHA256 password_digest (600,000 iterations, client ID as salt).
+  Reauthentication additionally requires the private reconnect_token from auth_ok,
   retained in browser sessionStorage. The ID/token pair is also saved per name in localStorage
   for recovery after re-entering name/password at the same origin; passwords/digests are not stored
   there. Pending sockets cannot subscribe, replace a player or act.
