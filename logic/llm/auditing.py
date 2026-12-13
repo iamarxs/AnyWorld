@@ -14,7 +14,7 @@ from core.schemas import (
     SummaryAudit,
 )
 from . import prompts
-from .errors import LLMResolutionError, SummaryRejectedError
+from .errors import LLMRepairError, SummaryRejectedError
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ async def classify_hidden_checks(
             name, plan.hidden_roll_sources[name], planning_input
         )
         verdict = await parse(messages, AuditVerdict, "dice_audit", repair_attempt=repair_attempt)
-        if verdict.preserved:
+        if verdict.accepted:
             hidden.append(name)
         else:
             logger.info("Rejected private source for %r; retaining public action check", name)
@@ -61,14 +61,18 @@ async def audit_chance_outcomes(
     events: list[ChanceEventResult],
     *,
     repair_attempt: int,
+    historical_effect: str | None = None,
 ) -> None:
     """Reject omitted event effects before publishing or remembering a round."""
-    audit_messages = prompts.chance_outcomes_audit_prompt(result, events)
+    audit_messages = prompts.chance_outcomes_audit_prompt(
+        result, events, historical_effect=historical_effect
+    )
     audit = await parse(audit_messages, AuditVerdict, "event_audit", repair_attempt=repair_attempt)
-    if not audit.preserved:
-        raise LLMResolutionError(
-            "Private chance event consequences were omitted or contradicted. "
-            "Rewrite the round honoring the same event results: " + "; ".join(audit.corrections)
+    if not audit.accepted:
+        raise LLMRepairError(
+            "Private chance event consequences were omitted or contradicted.",
+            "Rewrite the round honoring the same event results: "
+            + "; ".join(audit.actionable_corrections)[:500],
         )
     logger.info("Private chance event narrative audit passed")
 

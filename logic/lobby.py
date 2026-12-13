@@ -1,22 +1,32 @@
 """Authentication, scenario creation, chat, and lobby transitions."""
 
+import asyncio
 import hashlib
 import hmac
 import logging
+from time import monotonic
 from collections.abc import Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from core.config import settings
-from core.schemas import ClientPayload, ServerEvent, StructuredChanceRule
+from core.schemas import (
+    ClientPayload,
+    ServerEvent,
+    StructuredChanceRule,
+    ScenarioInput,
+    TypingInput,
+)
 from logic.dice import combine_private_guidance
 from logic.models import GameState, Player
+from logic.journal import PrivateJournal
 from logic.validation import clean_optional_text, clean_text
 
 if TYPE_CHECKING:
     from logic.engine import GameEngine
 
 LOGGER = logging.getLogger(__name__)
+AUTH_PBKDF2_ITERATIONS = 600_000
 CURRENT_OWNER: ContextVar[Callable[[], bool]] = ContextVar("socket_owner", default=lambda: True)
 
 
@@ -45,7 +55,13 @@ class LobbyMixin:
             if not authorize():
                 return
             LOGGER.info("Client event rejected event=%s", payload.event_type)
-            await self._send_error(client_id, str(exc))
+            if payload.event_type == "action":
+                error = await self.action_rejection(client_id, payload.data, str(exc))
+                if not authorize():
+                    return
+                await self.sender.send_personal(client_id, ServerEvent(type="error", payload=error))
+            else:
+                await self._send_error(client_id, str(exc))
             if payload.event_type == "action":
                 async with self.effects_lock:
                     async with self.lock:
@@ -58,6 +74,43 @@ class LobbyMixin:
                         await self.sender.send_personal(client_id, directive)
         finally:
             CURRENT_OWNER.reset(token)
+
+    async def action_rejection(
+        self: "GameEngine", client_id: str, data: object, message: str
+    ) -> dict[str, object]:
+        """Return an owner-only, scoped rejection without reflecting submitted text."""
+        error: dict[str, object] = {"msg": message}
+        if not isinstance(data, dict):
+            return error
+        action_id = data.get("action_id")
+        session_id = data.get("session_id")
+        number = data.get("round_number")
+        if (
+            not isinstance(action_id, str)
+            or not 1 <= len(action_id) <= 64
+            or not isinstance(session_id, str)
+            or len(session_id) > 36
+            or type(number) is not int
+        ):
+            return error
+        async with self.lock:
+            can_resubmit = (
+                session_id == self.session_id
+                and number == self.round_counter + 1
+                and (client_id, action_id) not in self.accepted_actions
+            )
+            try:
+                self._action_allowed(client_id)
+            except ValueError:
+                can_resubmit = False
+        return {
+            **error,
+            "code": "action_rejected",
+            "action_id": action_id,
+            "session_id": session_id,
+            "round_number": number,
+            "can_resubmit": can_resubmit,
+        }
 
     async def _authenticate(
         self: "GameEngine",
@@ -75,31 +128,52 @@ class LobbyMixin:
         name = clean_text(data.get("name"), "name", 40)
         digest = clean_text(data.get("password_digest"), "password_digest", 64)
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            raise ValueError("'password_digest' must be a lowercase SHA-256 digest")
+            raise ValueError("'password_digest' must be a lowercase 256-bit hexadecimal proof")
+        # Snapshot the expected role before performing expensive password derivation.
+        # Recheck the role, password and reconnect proof under the state lock before
+        # promotion: a concurrent join/new game must not authorize a stale result.
+        initial_player = self.players.get(client_id)
+        if initial_player is not None and not self.reconnect_proof_matches(
+            client_id, data.get("reconnect_token")
+        ):
+            raise ValueError("Invalid reconnect token for this session.")
+        if initial_player is None and self.state not in {
+            GameState.AWAITING_HOST,
+            GameState.AWAITING_PLAYERS,
+        }:
+            raise ValueError("The game is not accepting new players.")
+        host = (
+            initial_player.is_host
+            if initial_player is not None
+            else self.state is GameState.AWAITING_HOST
+        )
+        initial_password = (
+            settings.server.host_password if host else settings.server.player_password
+        )
+        verified = await asyncio.to_thread(
+            self._password_matches, digest, initial_password, client_id
+        )
         directive = None
         actions = None
         async with self.lock:
             existing = self.players.get(client_id)
             if existing is not None:
+                if not self.reconnect_proof_matches(client_id, data.get("reconnect_token")):
+                    raise ValueError("Invalid reconnect token for this session.")
                 expected = (
                     settings.server.host_password
                     if existing.is_host
                     else (settings.server.player_password)
                 )
-                if not self._password_matches(digest, expected, client_id):
+                if not verified or initial_password != expected:
                     raise ValueError("Invalid password for this session.")
-                reconnect_token = data.get("reconnect_token")
-                if not isinstance(reconnect_token, str) or not hmac.compare_digest(
-                    reconnect_token.encode("utf-8"), existing.reconnect_token.encode("ascii")
-                ):
-                    raise ValueError("Invalid reconnect token for this session.")
             elif self.state is GameState.AWAITING_HOST:
-                if not self._password_matches(digest, settings.server.host_password, client_id):
+                if not verified or initial_password != settings.server.host_password:
                     raise ValueError("The host must join first with the host password.")
             else:
                 if self.state is not GameState.AWAITING_PLAYERS:
                     raise ValueError("The game is not accepting new players.")
-                if not self._password_matches(digest, settings.server.player_password, client_id):
+                if not verified or initial_password != settings.server.player_password:
                     raise ValueError("Invalid player password.")
                 if len(self.players) >= settings.server.max_players:
                     raise ValueError("Server is at maximum capacity.")
@@ -154,8 +228,23 @@ class LobbyMixin:
         """Return whether a digest matches the password bound to a client."""
         if not password:
             return False
-        expected = hashlib.sha256(f"{password}{client_id}".encode()).hexdigest()
+        expected = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            client_id.encode("utf-8"),
+            AUTH_PBKDF2_ITERATIONS,
+            dklen=32,
+        ).hex()
         return hmac.compare_digest(digest, expected)
+
+    def reconnect_proof_matches(self: "GameEngine", client_id: str, token: object) -> bool:
+        """A known identity alone is not proof; authenticate the private token first."""
+        player = self.players.get(client_id)
+        return (
+            player is not None
+            and isinstance(token, str)
+            and hmac.compare_digest(token.encode("utf-8"), player.reconnect_token.encode("ascii"))
+        )
 
     async def _chat(self: "GameEngine", client_id: str, data: dict[str, object]) -> None:
         """Broadcast a player's chat message to all connections."""
@@ -170,11 +259,46 @@ class LobbyMixin:
             ServerEvent(type="chat_echo", payload={"name": player.name, "chat": message})
         )
 
+    async def _typing(self: "GameEngine", client_id: str, data: dict[str, object]) -> None:
+        """Relay short-lived, rate-limited activity, never input text or journal events."""
+        request = TypingInput.model_validate(data)
+        async with self.lock:
+            player = self.players.get(client_id)
+            if not CURRENT_OWNER.get()() or player is None or not player.is_connected:
+                return
+            if request.channel == "action" and (
+                self.state is not GameState.ACTIVE_TURN
+                or self.active_player_id != client_id
+                or client_id in self.round_buffer
+                or request.round_number != self.round_counter + 1
+            ):
+                return
+            key = (client_id, request.channel)
+            now = monotonic()
+            if now - self.typing_last.get(key, float("-inf")) < 0.75:
+                return
+            self.typing_last[key] = now
+            event = ServerEvent(
+                type="typing",
+                payload={
+                    "session_id": self.session_id,
+                    "name": player.name,
+                    "channel": request.channel,
+                    **(
+                        {"round_number": request.round_number}
+                        if request.channel == "action"
+                        else {}
+                    ),
+                },
+            )
+        await self.sender.broadcast_except(client_id, event)
+
     async def _initialize_scenario(
         self: "GameEngine", client_id: str, data: dict[str, object]
     ) -> None:
         """Accept the host's scenario and launch its preparation job."""
         scenario = clean_text(data.get("scenario"), "scenario", 20_000)
+        secret_actions_enabled = ScenarioInput.model_validate(data).secret_actions_enabled
         guidance = clean_optional_text(data.get("guidance"), "guidance", 5_000)
         rule = (
             StructuredChanceRule.model_validate(data["chance_rule"])
@@ -198,6 +322,7 @@ class LobbyMixin:
                     private_guidance,
                     rule,
                     freeform_guidance=guidance,
+                    secret_actions_enabled=secret_actions_enabled,
                 ),
                 GameState.SCENARIO_INJECTION,
             )
@@ -211,9 +336,11 @@ class LobbyMixin:
         rule: StructuredChanceRule | None = None,
         *,
         freeform_guidance: str = "",
+        secret_actions_enabled: bool = False,
     ) -> None:
         """Generate only the title and open the lobby for players."""
         self.resolver.set_genesis(scenario, guidance)
+        self.resolver.configure_secret_actions(secret_actions_enabled)
         self.resolver.configure_chance_rule(rule)
         await self.resolver.prepare_chance_rule()
         title = await self.resolver.generate_scenario_title()
@@ -225,13 +352,18 @@ class LobbyMixin:
                 self.private_guidance = guidance
                 self.freeform_guidance = freeform_guidance
                 self.chance_rule = rule
+                self.secret_actions_enabled = secret_actions_enabled
                 self.scenario_title = title
                 self.state = GameState.AWAITING_PLAYERS
             await self.sender.send_personal(
                 client_id,
                 ServerEvent(
                     type="scenario_ready",
-                    payload={"title": self.scenario_title, "original_scenario": scenario},
+                    payload={
+                        "title": self.scenario_title,
+                        "original_scenario": scenario,
+                        "secret_actions_enabled": self.secret_actions_enabled,
+                    },
                 ),
             )
             LOGGER.info("Scenario title ready; lobby accepting players")
@@ -268,11 +400,27 @@ class LobbyMixin:
                     opening_scenario=self.original_scenario,
                     private_guidance=self.freeform_guidance,
                     chance_rule=self.chance_rule,
+                    secret_actions_enabled=self.secret_actions_enabled,
+                    private_messages=getattr(resolution, "private_messages", {}),
                 )
                 async with self.lock:
                     if not self._job_current(epoch):
                         return
                     self.resolver.commit_resolution(prepared)
+                    private_events = []
+                    for player_id in self.join_order:
+                        player = self.players[player_id]
+                        message = getattr(resolution, "private_messages", {}).get(player.name)
+                        if message:
+                            journal = self.private_journals.setdefault(
+                                player_id, PrivateJournal(self.session_id)
+                            )
+                            private_events.append(
+                                (
+                                    player_id,
+                                    journal.append({"round_number": 0, "resolution": message}),
+                                )
+                            )
                     self.current_scenario_state = resolution.global_narrative
                     self.opening_scenario = resolution.global_narrative
                     # The opening establishes in-world presence. Earlier transport
@@ -286,11 +434,12 @@ class LobbyMixin:
             finally:
                 if not committed:
                     await self.transcript.discard_uncommitted()
-            payload = resolution.model_dump()
+            payload = resolution.model_dump(exclude={"private_messages"})
             payload.update(
                 scenario_title=self.scenario_title, original_scenario=self.original_scenario
             )
             self.pending_delivery.append(ServerEvent(type="state_update", payload=payload))
+            self.pending_delivery.extend(private_events)
             self.pending_delivery.append(
                 ServerEvent(type="system_msg", payload={"msg": "The game has started."})
             )
@@ -336,6 +485,12 @@ class LobbyMixin:
         """Build the reconnect snapshot for an authenticated player."""
         return {
             "client_id": player.client_id,
+            "secret_actions_enabled": self.secret_actions_enabled,
+            "latest_private_event_id": (
+                self.private_journals[player.client_id].cursor
+                if player.client_id in self.private_journals
+                else 0
+            ),
             "session_id": self.session_id,
             "latest_event_id": self.journal.cursor,
             "latest_round": self.latest_round,

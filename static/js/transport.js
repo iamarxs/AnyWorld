@@ -13,6 +13,7 @@ function send(eventType, data) {
 }
 
 function connectSocket() {
+    resetTyping();
     resetJournalRequests();
     clearTimeout(clientSession.reconnectTimer);
     clearTimeout(clientSession.connectionTimer);
@@ -21,6 +22,8 @@ function connectSocket() {
     clientSession.ws = socket;
     clientSession.authenticated = false;
     elements.actionInput.disabled = true;
+    elements.secretActionInput.disabled = true;
+    elements.actionSubmitButton.disabled = true;
     elements.chatInput.disabled = true;
     if (previous && previous.readyState < WebSocket.CLOSING) previous.close();
     clientSession.connectionTimer = window.setTimeout(() => {
@@ -47,9 +50,12 @@ function connectSocket() {
         if (clientSession.ws !== socket) return;
         clearTimeout(clientSession.connectionTimer);
         clientSession.authenticated = false;
+        resetTyping();
         resetJournalRequests();
         elements.connectionStatus.textContent = "Reconnecting...";
         elements.actionInput.disabled = true;
+        elements.secretActionInput.disabled = true;
+        elements.actionSubmitButton.disabled = true;
         elements.chatInput.disabled = true;
         if (event.code === 4001 || event.code === 4002 || event.code === 1008) {
             clientSession.replaced = event.code === 4001;

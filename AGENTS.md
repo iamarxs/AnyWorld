@@ -3,6 +3,22 @@
 This guide is for developers and coding assistants. For playing, use [README.md](README.md).
 For setup, use [INSTALL.md](INSTALL.md) or [DOCKER.md](DOCKER.md).
 
+Secret-action mode: scenario_init accepts strict secret_actions_enabled (default false).
+Action submissions pair mandatory action with optional secret_action. RoundActions carries
+secret attempts/dice separately; SecretDicePlan and SecretRoundResolution use exact submitter
+keys. PendingRound retains secret dice for retries. Public results are explicitly projected;
+secret_result events go to their owner and private_journal_request pages only that owner's
+PrivateJournal, with independent cursors. Host status grants no override. Private replay and
+History browsing never feed PublicJournal or its export. HTML transcripts include all secret
+actions, outcomes and dice; model chain-of-thought is not requested. Preserve visibility and
+knowledge boundaries in retained history and summary audits. Mode assumes cooperative model
+use; semantic secrecy is best-effort. New games replace private journals with the engine.
+Enabled-mode narrative outputs also receive a bounded joint privacy/consistency audit via
+event_audit before remembering/commit, including regular-only rounds after earlier secrets.
+Rejections use the existing repair/retry path. This adds inference cost and does not guarantee
+secrecy. benchmarks/check_secret_actions.py requires --live and follows the configured memory
+policy; --force-compaction opts into process-local one-round checkpoint stress testing.
+
 It describes the current code. A difference from older requirements does not give permission
 to change the product. Record proposed fixes in TASKS.md.
 
@@ -75,8 +91,9 @@ to change the product. Record proposed fixes in TASKS.md.
   uncertain; they are not rejected solely because the requested target seems impossible.
   No generation occurs just because a player joins.
 - Client envelope: event_type plus object data. Events: auth, chat, action, scenario_init,
-  start_game, end_game, new_game, retry_round, journal_request. Auth sends name and SHA-256 password_digest
-  of password + client ID. Reauthentication additionally requires the private reconnect_token from auth_ok,
+  start_game, end_game, new_game, retry_round, journal_request. Auth sends name and a 256-bit
+  PBKDF2-HMAC-SHA256 password_digest (600,000 iterations, client ID as salt).
+  Reauthentication additionally requires the private reconnect_token from auth_ok,
   retained in browser sessionStorage. The ID/token pair is also saved per name in localStorage
   for recovery after re-entering name/password at the same origin; passwords/digests are not stored
   there. Pending sockets cannot subscribe, replace a player or act.

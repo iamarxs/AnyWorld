@@ -1,11 +1,22 @@
 """Shared deterministic clients and resolver contracts for offline tests."""
 
 from types import SimpleNamespace
+import json
 
 from core.schemas import (
     AuditVerdict,
+    EvidenceAuditVerdict,
+    PlanningAuditVerdict,
+    RegularResultEvidence,
+    ExposureEvidence,
+    PartialProgressEvidence,
+    ConcealedChangeEvidence,
     ContextSummary,
     DicePlan,
+    SecretDicePlan,
+    SecretCheck,
+    SecretRoundResolution,
+    SecretAdjudication,
     RoundResolution,
     ScenarioTitle,
     ServerEvent,
@@ -13,6 +24,19 @@ from core.schemas import (
 )
 from logic.models import PreparedResolution
 from logic.presentation import name_resolution
+
+
+def secret_check(required=False, observers=(), contest="", theft_victim=""):
+    return SecretCheck(
+        mode="check" if required else "automatic_success",
+        obstacle="A guarded obstacle." if required else "",
+        failure_cost="The attempt consumes the round." if required else "",
+        observers=list(observers),
+        identifies_actor=bool(observers),
+        contest=contest,
+        custody="individual" if theft_victim else "shared" if contest else "none",
+        custodian=theft_victim,
+    )
 
 
 class FakeSender:
@@ -44,6 +68,9 @@ class FakeResolver:
 
     def configure_chance_rule(self, rule) -> None:
         self.chance_rule = rule
+
+    def configure_secret_actions(self, enabled) -> None:
+        self.secret_actions_enabled = enabled
 
     def __init__(self) -> None:
         """Initialize the fake resolver state."""
@@ -86,6 +113,12 @@ class FakeResolver:
         pass
 
     async def plan_dice(self, actions, current_state=""):
+        if getattr(actions, "secret_attempts", {}):
+            return SecretDicePlan(
+                rolls={name: False for name in actions},
+                hidden_rolls=[],
+                secret_checks={name: secret_check() for name in actions.secret_attempts},
+            )
         return DicePlan(rolls={name: False for name in actions}, hidden_rolls=[])
 
     async def stage_start_state(self, names):
@@ -153,6 +186,19 @@ class FakeClient:
         result = self.result
         if callable(result):
             result = result(kwargs)
+        elif kwargs["response_format"] is PlanningAuditVerdict:
+            result = PlanningAuditVerdict(findings=[])
+        elif kwargs["response_format"] is EvidenceAuditVerdict:
+            result = EvidenceAuditVerdict(
+                partial_progress=[],
+                exposure_results=[],
+                discovery_claims=[],
+                regular_results=[],
+                preserved=True,
+                findings=[],
+            )
+        elif kwargs["response_format"] is AuditVerdict:
+            result = AuditVerdict(preserved=True, corrections=[])
         elif isinstance(result, DicePlan) and kwargs["response_format"] in (
             AuditVerdict,
             SummaryAudit,
@@ -184,6 +230,96 @@ class FakeClient:
                         ].get("required", ["Alice"])
                     },
                 )
+        schema = kwargs["response_format"]
+        if isinstance(result, EvidenceAuditVerdict):
+            contract = {}
+            for message in reversed(kwargs["messages"]):
+                marker = "Authoritative secret outcomes: "
+                if marker in message["content"]:
+                    contract, _ = json.JSONDecoder().raw_decode(
+                        message["content"].split(marker, 1)[1]
+                    )
+                    break
+            for message in reversed(kwargs["messages"]):
+                if message["role"] != "assistant":
+                    continue
+                try:
+                    candidate = json.loads(message["content"])
+                except ValueError:
+                    continue
+                if isinstance(candidate, dict) and "player_resolutions" in candidate:
+                    result = result.model_copy(
+                        update={
+                            "regular_results": result.regular_results
+                            or [
+                                RegularResultEvidence(
+                                    actor=name,
+                                    field_path=["player_resolutions", name],
+                                    status="completed",
+                                    evidence=text,
+                                )
+                                for name, text in candidate["player_resolutions"].items()
+                            ],
+                            "partial_progress": result.partial_progress
+                            or [
+                                PartialProgressEvidence(
+                                    actor=name,
+                                    status="progress",
+                                    evidence=text,
+                                    change_kind="preparation",
+                                    benefit=text,
+                                )
+                                for name, text in candidate.get("secret_resolutions", {}).items()
+                                if contract.get(name, {}).get("outcome") == "partial_success"
+                            ],
+                            "concealed_changes": result.concealed_changes
+                            or [
+                                ConcealedChangeEvidence(
+                                    actor=name,
+                                    status="not_public",
+                                    field_path=[],
+                                    evidence="",
+                                    observer="",
+                                    observation_path=[],
+                                    observation_evidence="",
+                                )
+                                for name, outcome in contract.items()
+                                if outcome.get("goal_completed")
+                                and outcome.get("discovery") in {"none", "optional_hint"}
+                            ],
+                            "exposure_results": result.exposure_results
+                            or [
+                                ExposureEvidence(
+                                    actor=name, status="witnessed_attempt", evidence=text
+                                )
+                                for name, text in candidate.get("discoveries", {}).items()
+                                if text and name.casefold() in text.casefold()
+                            ],
+                        }
+                    )
+                    break
+        if (
+            issubclass(schema, SecretAdjudication)
+            and isinstance(result, RoundResolution)
+            and not isinstance(result, SecretAdjudication)
+        ):
+            result = SecretAdjudication(
+                **result.model_dump(),
+                **({} if isinstance(result, SecretRoundResolution) else {"secret_resolutions": {}}),
+                discoveries={
+                    name: ""
+                    for name in schema.model_json_schema()["properties"]["discoveries"]["required"]
+                },
+            )
+        elif (
+            issubclass(schema, RoundResolution)
+            and not issubclass(schema, SecretRoundResolution)
+            and isinstance(result, SecretRoundResolution)
+        ):
+            result = RoundResolution(
+                global_narrative=result.global_narrative,
+                player_resolutions=result.player_resolutions,
+            )
         return SimpleNamespace(
             choices=[
                 SimpleNamespace(

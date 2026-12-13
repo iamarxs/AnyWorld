@@ -7,7 +7,26 @@ function handleMessage(message, replayed = false) {
         return;
     }
     if (type !== "auth_ok" && payload.session_id && payload.session_id !== clientSession.sessionId) return;
-    if (type === "journal_page") { handleJournalPage(payload); return; }
+    if (type === "journal_page") {
+        if (payload.mode !== "history" || !elements.privateHistory.checked) handleJournalPage(payload);
+        return;
+    }
+    if (type === "private_journal_page") {
+        if (payload.mode === "history") {
+            if (elements.privateHistory.checked) handleJournalPage(payload);
+            return;
+        }
+        clearJournalRequest("private-replay");
+        (payload.events || []).forEach(renderSecretResult);
+        clientSession.privateCursor = Math.max(clientSession.privateCursor, payload.cursor || 0);
+        if (payload.has_more) requestJournal("replay", payload.cursor, "", true);
+        return;
+    }
+    if (type === "secret_result") { renderSecretResult(message); return; }
+    if (type === "typing") {
+        if (!replayed && !clientSession.replaying) receiveTyping(payload);
+        return;
+    }
     if (clientSession.replaying && !replayed &&
         !["auth_ok", "error", "token_usage", "action_accepted"].includes(type)) {
         if (clientSession.liveEvents.length >= 512) {
@@ -22,11 +41,17 @@ function handleMessage(message, replayed = false) {
         clientSession.cursor = payload.event_id;
     }
     if (type === "auth_ok") {
+        resetTyping();
         clientSession.liveEvents = [];
-        if (payload.session_id && payload.session_id !== clientSession.sessionId) {
+        const owner = payload.client_id || clientSession.clientId;
+        const previousOwner = clientSession.authenticatedOwner || clientSession.draftClientId;
+        const identityChanged = previousOwner && previousOwner !== owner;
+        if (identityChanged || (payload.session_id && payload.session_id !== clientSession.sessionId)) {
             clientSession.replaying = false;
             resetJournalRequests();
             clientSession.cursor = 0;
+            clientSession.privateCursor = 0;
+            clientSession.renderedSecrets.clear();
             clientSession.renderedRounds.clear();
             renderedActions.clear();
             playerColors.clear();
@@ -38,17 +63,21 @@ function handleMessage(message, replayed = false) {
             elements.historyModal.hidden = true;
             clientSession.historyCursor = 0;
             elements.historySearch.value = "";
+            elements.privateHistory.checked = false;
             elements.historyNext.disabled = true;
             elements.historyExport.disabled = false;
             clientSession.exportEvents = [];
             clientSession.exportUntil = null;
             elements.title.textContent = "Awaiting scenario initialization...";
             elements.tokenUsage.hidden = true;
-            if (clientSession.sessionId || clientSession.draftSessionId !== payload.session_id ||
+            elements.tokenUsage.open = false;
+            document.getElementById("token-details").replaceChildren();
+            if (identityChanged || clientSession.sessionId || clientSession.draftSessionId !== payload.session_id ||
                 (clientSession.pendingAction &&
                     clientSession.pendingAction.session_id !== payload.session_id)) {
                 clientSession.pendingAction = null;
                 elements.actionInput.value = "";
+                elements.secretActionInput.value = "";
             }
             elements.chatInput.value = "";
             if (payload.is_host && payload.state === "SCENARIO_INJECTION") {
@@ -67,8 +96,14 @@ function handleMessage(message, replayed = false) {
         clientSession.replaced = false;
         elements.reclaimButton.hidden = true;
         clientSession.sessionId = payload.session_id || clientSession.sessionId;
-        saveDraft();
+        if (clientSession.draftRoundNumber && payload.round_number &&
+            clientSession.draftRoundNumber !== payload.round_number) {
+            clientSession.pendingAction = null;
+            elements.actionInput.value = "";
+            elements.secretActionInput.value = "";
+        }
         clientSession.roundNumber = payload.round_number || null;
+        saveDraft();
         (payload.accepted_actions || []).forEach(acceptAction);
         rememberAuth({ ...clientSession.savedAuth, name: payload.name, reconnect_token: payload.reconnect_token });
         // Persist only the identity proof, never the password or password digest.
@@ -78,6 +113,13 @@ function handleMessage(message, replayed = false) {
             reconnectToken: payload.reconnect_token,
         }));
         clientSession.authenticated = true;
+        clientSession.authenticatedOwner = owner;
+        clientSession.draftClientId = owner;
+        clientSession.secretActionsEnabled = payload.secret_actions_enabled === true;
+        elements.secretActionControls.hidden = !clientSession.secretActionsEnabled;
+        if (payload.latest_private_event_id > clientSession.privateCursor) {
+            requestJournal("replay", clientSession.privateCursor, "", true);
+        }
         elements.chatInput.disabled = false;
         elements.connectionStatus.textContent = "Connected";
         elements.loginModal.hidden = true;
@@ -92,6 +134,8 @@ function handleMessage(message, replayed = false) {
             payload.active_player_id === clientSession.clientId) {
             send("action", pending);
             elements.actionInput.disabled = true;
+            elements.secretActionInput.disabled = true;
+            elements.actionSubmitButton.disabled = true;
         }
     } else if (type === "action_accepted") {
         acceptAction(payload);
@@ -101,9 +145,11 @@ function handleMessage(message, replayed = false) {
         syncActions(payload.round_number, payload.submitted_actions);
         applyTurn(payload.active_player_id, payload.active_player_name);
     } else if (type === "round_start") {
+        setTypingTurn();
         clientSession.roundNumber = payload.round_number;
         startRound(payload.round_number);
     } else if (type === "action_echo") {
+        if (!replayed && payload.player_name === typingState.activePlayer) setTypingTurn();
         showAction(
             payload.round_number,
             payload.player_name,
@@ -111,6 +157,7 @@ function handleMessage(message, replayed = false) {
             payload.player_color_index,
         );
     } else if (type === "state_update") {
+        if (!replayed) setTypingTurn();
         appendScenario(payload.original_scenario, true);
         if (!replayed) setThinking(false);
         setPlayerOrder(payload.player_order);
@@ -123,6 +170,7 @@ function handleMessage(message, replayed = false) {
     } else if (type === "dm_thinking") {
         setThinking(Boolean(payload.active));
         if (payload.active) {
+            setTypingTurn();
             elements.retryRoundButton.hidden = true;
             elements.endGameButton.hidden = !clientSession.isHost;
             if (!clientSession.scenarioSubmitting) {
@@ -130,6 +178,7 @@ function handleMessage(message, replayed = false) {
             }
         }
     } else if (type === "chat_echo") {
+        if (!replayed) clearTyping("chat", payload.name);
         appendText(
             elements.chatMessages,
             `${payload.name}: ${payload.chat}`,
@@ -147,42 +196,20 @@ function handleMessage(message, replayed = false) {
             elements.hostModal.hidden = true;
         }
     } else if (type === "token_usage") {
-        elements.tokenUsage.hidden = false;
-        elements.tokenUsage.title = payload.counting_method || "Estimated token usage";
-        const used = Math.max(0, Number(payload.retained_context_tokens) || 0);
-        const limit = Math.max(1, Number(payload.context_window_size) || used || 1);
-        const ratio = Math.min(1, used / limit);
-        elements.tokenChart.style.background =
-            `conic-gradient(var(--accent) ${ratio * 360}deg, var(--border) ${ratio * 360}deg)`;
-        elements.tokenChart.setAttribute(
-            "aria-label",
-            `Estimated retained context: ${used.toLocaleString()} of ${limit.toLocaleString()}`,
-        );
-        const formatTotal = (value) => value == null ? "unknown" : value.toLocaleString();
-        const round = payload.round || {};
-        const game = payload.game || {};
-        elements.tokenCount.textContent = `≈ ${used.toLocaleString()} / ${limit.toLocaleString()}`;
-        document.getElementById("token-details").textContent = [
-            payload.counting_method || "Retained context is estimated; next input, schema and output are excluded.",
-            `Context limit source: ${payload.context_window_source || "configured"}`,
-            `Round tokens: ${formatTotal(round.total_tokens)} (input ${formatTotal(round.input_tokens)}, output ${formatTotal(round.completion_tokens)})`,
-            `Game tokens: ${formatTotal(game.total_tokens)}`,
-            `Round cache reads: ${formatTotal(round.cached_tokens)}`,
-            `llama.cpp processed / reused: ${formatTotal(round.processed_prompt_tokens)} / ${formatTotal(round.reused_prompt_tokens)}`,
-            `Requests: ${round.attempts || 0} · Errors: ${round.errors || 0} · Retries: ${round.retries || 0}`,
-            ...(clientSession.isHost ? [`Failed round attempts: ${payload.round_failures || 0}`] : []),
-            ...(clientSession.isHost ? [`Request time: ${(round.latency_seconds || 0).toFixed(2)}s`] : []),
-            ...(clientSession.isHost ? [`Round work time: ${(payload.round_work_seconds || 0).toFixed(2)}s (includes budgeting and retries)`] : []),
-            "Unknown means the provider did not report every counter; tokens are not a currency cost.",
-        ].join("\n");
+        renderTokenUsage(payload);
     } else if (type === "game_ended") {
+        resetTyping();
         setThinking(false);
         elements.actionInput.disabled = true;
+        elements.secretActionInput.disabled = true;
+        elements.actionSubmitButton.disabled = true;
         elements.endGameButton.hidden = true;
         elements.retryRoundButton.hidden = true;
         elements.newGameButton.hidden = !clientSession.isHost;
         appendText(elements.chatMessages, `System: ${payload.msg}`, "chat-entry", MAX_CHAT_ENTRIES);
     } else if (type === "scenario_ready") {
+        clientSession.secretActionsEnabled = payload.secret_actions_enabled === true;
+        elements.secretActionControls.hidden = !clientSession.secretActionsEnabled;
         clientSession.scenarioSubmitting = false;
         appendScenario(payload.original_scenario, true);
         elements.hostModal.hidden = false;
@@ -195,6 +222,14 @@ function handleMessage(message, replayed = false) {
         elements.scenarioForm.querySelector('button[type="submit"]').disabled = false;
     } else if (type === "error") {
         if (handleJournalError(payload)) return;
+        const pending = clientSession.pendingAction;
+        if (payload.code === "action_rejected" && payload.can_resubmit === true &&
+            pending && pending.action_id === payload.action_id &&
+            pending.session_id === payload.session_id && pending.round_number === payload.round_number &&
+            clientSession.roundNumber === payload.round_number) {
+            // Keep both drafts and the original submission ID for an explicit retry.
+            applyTurn(clientSession.clientId);
+        }
         const message = (payload.msg || "Unknown server error.") +
             (clientSession.isHost && payload.diagnosis ? "\n" + payload.diagnosis : "");
         if (clientSession.scenarioSubmitting) {
@@ -216,6 +251,8 @@ function handleMessage(message, replayed = false) {
             setThinking(false);
             elements.retryRoundButton.hidden = !clientSession.isHost;
             elements.actionInput.disabled = true;
+            elements.secretActionInput.disabled = true;
+            elements.actionSubmitButton.disabled = true;
         }
     }
 }
@@ -258,6 +295,7 @@ elements.scenarioForm.addEventListener("submit", (event) => {
             scenario: elements.scenario.value.trim(),
             chance_rule: rule,
             guidance: elements.guidance.value.trim(),
+            secret_actions_enabled: elements.secretActionsEnabled.checked,
         })
     ) {
         clientSession.scenarioSubmitting = true;
@@ -308,24 +346,36 @@ elements.chatForm.addEventListener("submit", (event) => {
     const message = elements.chatInput.value.trim();
     if (message && send("chat", { message })) {
         elements.chatInput.value = "";
+        typingState.lastSent.chat = -Infinity;
     }
 });
 
 elements.actionForm.addEventListener("submit", (event) => {
     event.preventDefault();
     const action = elements.actionInput.value.trim();
+    const secret_action = clientSession.secretActionsEnabled ? elements.secretActionInput.value.trim() : "";
     if (action && !elements.actionInput.disabled) {
         const previous = clientSession.pendingAction;
         clientSession.pendingAction = previous && previous.action === action &&
+            (previous.secret_action || "") === secret_action &&
             previous.session_id === clientSession.sessionId && previous.round_number === clientSession.roundNumber
-            ? previous : { action, action_id: createClientId(), session_id: clientSession.sessionId,
+            ? previous : { action, secret_action, action_id: createClientId(), session_id: clientSession.sessionId,
                 round_number: clientSession.roundNumber };
         saveDraft();
-        if (send("action", clientSession.pendingAction)) elements.actionInput.disabled = true;
+        if (send("action", clientSession.pendingAction)) {
+            elements.actionInput.disabled = true;
+            elements.secretActionInput.disabled = true;
+            elements.actionSubmitButton.disabled = true;
+        }
     }
 });
 
-elements.actionInput.addEventListener("input", saveDraft);
+elements.chatInput.addEventListener("input", () => reportTyping("chat"));
+elements.actionInput.addEventListener("input", () => {
+    saveDraft();
+    reportTyping("action");
+});
+elements.secretActionInput.addEventListener("input", saveDraft);
 elements.reclaimButton.addEventListener("click", () => {
     clientSession.replaced = false;
     elements.reclaimButton.hidden = true;

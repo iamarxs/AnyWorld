@@ -25,7 +25,7 @@ services:
       LLAMA_ARG_ALIAS: ${MODEL_ALIAS:-local}
     command:
     - --fit-ctx
-    - '131072'
+    - '65536'
     - --fit-target
     - ${LLAMA_FIT_TARGET:-1024}
     - -ngl

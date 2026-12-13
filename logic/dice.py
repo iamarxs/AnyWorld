@@ -191,6 +191,18 @@ def structured_rule_text(rule: StructuredChanceRule) -> str:
     )
 
 
+def freeform_guidance_for_rule(guidance: str, rule: StructuredChanceRule | None) -> str:
+    """Remove only the exact canonical structured rule appended by the server."""
+    if rule is None:
+        return guidance
+    serialized = structured_rule_text(rule)
+    if guidance == serialized:
+        return ""
+    if guidance.endswith("\n" + serialized):
+        return guidance[: -len(serialized) - 1]
+    return guidance
+
+
 def chance_events_from_decision(
     decision: ChanceRuleDecision | None,
     guidance: str,
@@ -210,7 +222,7 @@ def chance_events_from_decision(
         interpretation is None or interpretation.cadence != "per_round"
     ):
         occurrences = ["round"]
-    else:
+    elif not (interpretation is not None and interpretation.structured):
         normalized_occurrences = [" ".join(occurrence.split()) for occurrence in occurrences]
         if any(
             not occurrence
@@ -225,7 +237,7 @@ def chance_events_from_decision(
     events = []
     for occurrence in occurrences:
         if interpretation is not None:
-            if occurrence == "shared":
+            if occurrence == "shared" and interpretation.occurrence_scope == "shared":
                 occurrence = "The shared action trigger occurred"
             else:
                 occurrence = f"{occurrence} matched the normalized trigger"

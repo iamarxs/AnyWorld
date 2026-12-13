@@ -31,16 +31,18 @@ function resetJournalRequests() {
     [...journalRequests.keys()].forEach(failJournalRequest);
 }
 
-function requestJournal(mode, after = 0, search = "") {
-    clearJournalRequest(mode);
+function requestJournal(mode, after = 0, search = "", privateReplay = false) {
+    const requestKey = privateReplay ? "private-replay" : mode;
+    clearJournalRequest(requestKey);
     const request = { mode, after, limit: 100, search };
-    journalRequests.set(mode, request);
-    if (!send("journal_request", request)) {
-        failJournalRequest(mode);
+    journalRequests.set(requestKey, request);
+    if (!send(privateReplay || (mode === "history" && elements.privateHistory.checked)
+        ? "private_journal_request" : "journal_request", request)) {
+        failJournalRequest(requestKey);
         return;
     }
-    journalTimers.set(mode, window.setTimeout(() => {
-        failJournalRequest(mode);
+    journalTimers.set(requestKey, window.setTimeout(() => {
+        failJournalRequest(requestKey);
         showError("History request timed out. Please try again.");
     }, 30000));
 }
@@ -48,20 +50,22 @@ function requestJournal(mode, after = 0, search = "") {
 function handleJournalError(payload) {
     if (!["journal_rate_limited", "journal_request_failed"].includes(payload.code)) return false;
     const request = payload.request;
-    const pending = journalRequests.get(request?.mode);
+    const privateReplay = payload.request_event_type === "private_journal_request" && request?.mode === "replay";
+    const requestKey = privateReplay ? "private-replay" : request?.mode;
+    const pending = journalRequests.get(requestKey);
     if (!pending || ["mode", "after", "limit", "search"].some(
         (key) => pending[key] !== request[key])) return true;
     if (payload.code === "journal_request_failed") {
-        failJournalRequest(request.mode);
+        failJournalRequest(requestKey);
         showError(payload.msg || "History request failed. Please try again.");
         return true;
     }
-    clearTimeout(journalTimers.get(request.mode));
+    clearTimeout(journalTimers.get(requestKey));
     const socket = clientSession.ws;
-    journalTimers.set(request.mode, window.setTimeout(() => {
+    journalTimers.set(requestKey, window.setTimeout(() => {
         if (clientSession.ws === socket && clientSession.authenticated) {
-            requestJournal(request.mode, request.after, request.search);
-        } else failJournalRequest(request.mode);
+            requestJournal(request.mode, request.after, request.search, privateReplay);
+        } else failJournalRequest(requestKey);
     }, Math.max(100, Number(payload.retry_after_seconds) * 1000 + 50)));
     return true;
 }
@@ -99,7 +103,11 @@ function handleJournalPage(payload) {
         elements.historyEntries.replaceChildren();
         payload.events.forEach((event) => {
             const entry = document.createElement("pre");
-            entry.textContent = JSON.stringify(event, null, 2);
+            entry.textContent = event.type === "secret_result"
+                ? `Private round ${event.payload.round_number}\nAction: ${event.payload.action}\n` +
+                  `Response: ${event.payload.resolution}` +
+                  (Number.isInteger(event.payload.dice_result) ? `\nRoll: ${event.payload.dice_result}/100` : "")
+                : JSON.stringify(event, null, 2);
             elements.historyEntries.appendChild(entry);
         });
         clientSession.historyCursor = payload.cursor;
@@ -118,6 +126,10 @@ elements.historyClose.addEventListener("click", () => {
 });
 elements.historyForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    requestJournal("history", 0, elements.historySearch.value.trim());
+});
+elements.privateHistory.addEventListener("change", () => {
+    elements.historyEntries.replaceChildren();
     requestJournal("history", 0, elements.historySearch.value.trim());
 });
 elements.historyNext.addEventListener("click", () => {

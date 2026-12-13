@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
 from core.config import settings
-from core.schemas import RoundResolution, ServerEvent
+from core.schemas import RoundResolution, SecretRoundResolution, SecretDicePlan, ServerEvent
 from logic.dice import roll_chance, roll_d100, validate_chance_events
 from logic.llm.errors import LLMBackendUnavailableError, LLMResolutionError
 from logic.lobby import CURRENT_OWNER, LobbyMixin
@@ -22,8 +22,9 @@ from logic.models import (
     RoundActions,
 )
 from logic.transcript import GameTranscript
-from logic.journal import PublicJournal
-from logic.validation import clean_text
+from logic.secret_actions import secret_outcomes
+from logic.journal import PublicJournal, PrivateJournal
+from logic.validation import clean_text, clean_optional_text
 
 LOGGER = logging.getLogger(__name__)
 IDLE_ACTION = "[SYSTEM INJECTION: Player disconnected. Idle.]"
@@ -40,12 +41,14 @@ class GameEngine(LobbyMixin):
 
     PAYLOAD_HANDLERS = {
         "chat": "_chat",
+        "typing": "_typing",
         "scenario_init": "_initialize_scenario",
         "start_game": "_start_game",
         "end_game": "_end_game",
         "action": "_submit_action",
         "retry_round": "_retry_round",
         "journal_request": "_journal_page",
+        "private_journal_request": "_private_journal_page",
     }
 
     def __init__(self, sender: EventSender, resolver: ResolutionManager) -> None:
@@ -53,9 +56,12 @@ class GameEngine(LobbyMixin):
         self.sender, self.resolver = sender, resolver
         self.state = GameState.AWAITING_HOST
         self.players: dict[str, Player] = {}
+        self.typing_last: dict[tuple[str, str], float] = {}
         self.join_order: list[str] = []
         self.turn_queue: deque[str] = deque()
         self.round_buffer: dict[str, str] = {}
+        self.secret_buffer: dict[str, str] = {}
+        self.secret_actions_enabled = False
         self.active_player_id: str | None = None
         self.lock = asyncio.Lock()
         # Order committed transcript/events against end-game, without holding the
@@ -78,16 +84,25 @@ class GameEngine(LobbyMixin):
         self.transcript = GameTranscript()
         self.session_id = str(uuid4())
         self.journal = PublicJournal(self.session_id)
+        self.private_journals: dict[str, PrivateJournal] = {}
         self.latest_round: dict[str, object] | None = None
         self.accepted_actions: dict[tuple[str, str], dict[str, object]] = {}
-        self.pending_delivery: deque[ServerEvent] = deque()
+        self.pending_delivery: deque[ServerEvent | tuple[str, ServerEvent]] = deque()
         self.publication_lock = asyncio.Lock()
         self._published_cursor = 0
 
     async def _deliver_pending(self) -> None:
         """Finish committed events in order, under effects_lock, without inference."""
         while self.pending_delivery:
-            await self._broadcast(self.pending_delivery[0])
+            item = self.pending_delivery[0]
+            if isinstance(item, tuple):
+                owner, event = item
+                try:
+                    await self.sender.send_personal(owner, event)
+                except Exception:
+                    LOGGER.warning("Private outcome delivery failed; retained for replay")
+            else:
+                await self._broadcast(item)
             self.pending_delivery.popleft()
 
     async def _broadcast(self, event: ServerEvent) -> None:
@@ -115,6 +130,24 @@ class GameEngine(LobbyMixin):
         await self.sender.broadcast_global(event)
         if isinstance(event_id, int):
             self._published_cursor = event_id
+
+    async def _private_journal_page(self, client_id: str, data: dict[str, object]) -> None:
+        from core.schemas import JournalInput
+
+        request = JournalInput.model_validate(data)
+        async with self.lock:
+            player = self.players.get(client_id)
+            if player is None or not player.is_connected or not CURRENT_OWNER.get()():
+                raise ValueError("Authenticate before reading private history.")
+            journal = self.private_journals.get(client_id)
+        page = await (journal or PrivateJournal(self.session_id)).page(
+            request.after, request.limit, request.search
+        )
+        page["mode"] = request.mode
+        page["search"] = request.search
+        await self.sender.send_personal(
+            client_id, ServerEvent(type="private_journal_page", payload=page)
+        )
 
     async def _journal_page(self, client_id: str, data: dict[str, object]) -> None:
         from core.schemas import JournalInput
@@ -231,7 +264,12 @@ class GameEngine(LobbyMixin):
                                 payload={
                                     "msg": connection_hint
                                     + "Inference could not complete; see host diagnosis.",
-                                    "diagnosis": str(exc)[:1000],
+                                    "diagnosis": (
+                                        f"Secret-mode inference failed ({type(exc).__name__}). "
+                                        "See server logs for details."
+                                        if self.secret_actions_enabled
+                                        else str(exc)[:1000]
+                                    ),
                                     "phase": failure_state.name,
                                     "round_paused": self.round_paused,
                                     "state": self.state.name,
@@ -345,14 +383,19 @@ class GameEngine(LobbyMixin):
     async def _submit_action(self, client_id: str, data: dict[str, object]) -> None:
         """Validate and buffer a player action, launching a round when complete."""
         action = clean_text(data.get("action"), "action", 4_000)
+        secret_action = clean_optional_text(data.get("secret_action"), "secret_action", 4_000)
+        if secret_action and not self.secret_actions_enabled:
+            raise ValueError("Secret actions are disabled for this game.")
         action_id = data.get("action_id")
         if action_id is not None:
             if data.get("session_id") != self.session_id:
                 raise ValueError("This action belongs to another session.")
             previous = self.accepted_actions.get((client_id, action_id))
             if previous is not None:
-                if previous["action"] != action or previous["round_number"] != data.get(
-                    "round_number"
+                if (
+                    previous.get("secret_action", "") != secret_action
+                    or previous["action"] != action
+                    or previous["round_number"] != data.get("round_number")
                 ):
                     raise ValueError("An action ID cannot be reused for a different action.")
                 await self.sender.send_personal(
@@ -369,7 +412,10 @@ class GameEngine(LobbyMixin):
             candidate = dict(self.round_buffer)
             candidate[client_id] = action
             participants = self._participants_locked()
-            named = self._round_actions(candidate, participants)
+            secrets = dict(self.secret_buffer)
+            if secret_action:
+                secrets[client_id] = secret_action
+            named = self._round_actions(candidate, participants, secrets)
             current_state = self.current_scenario_state or ""
         try:
             await self.resolver.preflight_round(named, current_state)
@@ -384,12 +430,15 @@ class GameEngine(LobbyMixin):
                     raise ValueError("Party presence changed; please submit your action again.")
                 player = self.players[client_id]
                 self.round_buffer[client_id] = action
+                if secret_action:
+                    self.secret_buffer[client_id] = secret_action
                 if action_id is not None:
                     self.accepted_actions[(client_id, action_id)] = {
                         "session_id": self.session_id,
                         "action_id": action_id,
                         "round_number": self.round_counter + 1,
                         "action": action,
+                        "secret_action": secret_action,
                     }
                 action_event = ServerEvent(
                     type="action_echo",
@@ -471,25 +520,37 @@ class GameEngine(LobbyMixin):
 
     def _participants_locked(self) -> dict[str, Participant]:
         return {
-            item: Participant(p.name, p.departure_pending, p.return_pending, p.connection_version)
+            item: Participant(
+                p.name, p.departure_pending, p.return_pending, p.connection_version, p.is_host
+            )
             for item in self.join_order
             if (p := self.players[item]).is_connected or p.departure_pending or p.return_pending
         }
 
     @staticmethod
     def _round_actions(
-        actions: dict[str, str], participants: dict[str, Participant]
+        actions: dict[str, str],
+        participants: dict[str, Participant],
+        secret_actions: dict[str, str] | None = None,
     ) -> RoundActions:
         return RoundActions(
             {p.name: actions.get(item, IDLE_ACTION) for item, p in participants.items()},
             {p.name: p for p in participants.values()},
+            {
+                participants[item].name: text
+                for item, text in (secret_actions or {}).items()
+                if item in participants
+            },
         )
 
     def _launch_round_locked(self, actions: dict[str, str], *, retry: bool = False) -> None:
         """Prepare and launch a round resolution job from buffered actions."""
         if not retry:
             self.pending_resolution = PendingRound(
-                dict(actions), self._participants_locked(), self.current_scenario_state or ""
+                dict(actions),
+                self._participants_locked(),
+                self.current_scenario_state or "",
+                secret_actions=dict(self.secret_buffer),
             )
         self._launch_job_locked(self._resolve_round, GameState.AWAITING_LLM)
 
@@ -553,10 +614,13 @@ class GameEngine(LobbyMixin):
         assert pending is not None
         actions = pending.actions
         participants = pending.participants
-        llm_actions = self._round_actions(actions, participants)
+        llm_actions = self._round_actions(actions, participants, pending.secret_actions)
         reused_dice = pending.dice is not None
         if pending.dice is None:
             plan = await self.resolver.plan_dice(llm_actions, pending.previous_state)
+            secret_rolls = plan.secret_rolls if isinstance(plan, SecretDicePlan) else {}
+            if set(secret_rolls) != set(llm_actions.secret_attempts):
+                raise LLMResolutionError("Invalid secret dice participants.")
             if set(plan.rolls) != set(llm_actions) or not set(plan.hidden_rolls) <= {
                 name for name, required in plan.rolls.items() if required
             }:
@@ -570,8 +634,24 @@ class GameEngine(LobbyMixin):
             except ValueError as exc:
                 raise LLMResolutionError(str(exc)) from exc
             pending.hidden = set(plan.hidden_rolls)
+            pending.secret_checks = (
+                {name: check.model_copy(deep=True) for name, check in plan.secret_checks.items()}
+                if isinstance(plan, SecretDicePlan)
+                else {}
+            )
             pending.chance_events = [roll_chance(event) for event in chance_events]
             pending.dice = {name: roll_d100() for name, required in plan.rolls.items() if required}
+            pending.secret_dice = {
+                name: roll_d100() for name, required in secret_rolls.items() if required
+            }
+        llm_actions.secret_dice = dict(pending.secret_dice)
+        llm_actions.secret_checks = {
+            name: check.model_copy(deep=True) for name, check in pending.secret_checks.items()
+        }
+        secret_check_outcomes = {
+            name: outcome["outcome"]
+            for name, outcome in secret_outcomes(pending.secret_checks, pending.secret_dice).items()
+        }
         if self.private_guidance:
             LOGGER.info(
                 "Private guidance checks round=%d generation=%d reused=%s rolls=%s",
@@ -589,7 +669,20 @@ class GameEngine(LobbyMixin):
                 self.round_counter + 1,
                 epoch,
                 reused_dice,
-                json.dumps([result.model_dump() for result in pending.chance_events]),
+                json.dumps(
+                    [
+                        (
+                            result.model_dump()
+                            if result.occurred
+                            else {
+                                "chance_percent": result.event.chance_percent,
+                                "roll": result.roll,
+                                "occurred": False,
+                            }
+                        )
+                        for result in pending.chance_events
+                    ]
+                ),
             )
         prepared = await self.resolver.stage_resolution(
             llm_actions,
@@ -598,6 +691,13 @@ class GameEngine(LobbyMixin):
             **({"chance_events": pending.chance_events} if pending.chance_events else {}),
         )
         resolution = prepared.result
+        secrets = (
+            resolution.secret_resolutions if isinstance(resolution, SecretRoundResolution) else {}
+        )
+        if set(secrets) != set(llm_actions.secret_actions) or any(
+            not text.strip() for text in secrets.values()
+        ):
+            raise LLMResolutionError("Invalid secret resolution recipients or empty outcome.")
         if (
             set(resolution.player_resolutions) != set(llm_actions)
             or not resolution.global_narrative.strip()
@@ -608,7 +708,10 @@ class GameEngine(LobbyMixin):
             name: value for name, value in pending.dice.items() if name not in pending.hidden
         }
         display_actions = {p.name: actions[item] for item, p in participants.items()}
-        display = resolution
+        display = RoundResolution(
+            player_resolutions=resolution.player_resolutions,
+            global_narrative=resolution.global_narrative,
+        )
         async with self.effects_lock:
             async with self.lock:
                 if not self._job_current(epoch):
@@ -616,6 +719,25 @@ class GameEngine(LobbyMixin):
                 self.resolver.commit_resolution(prepared)
                 self.round_counter += 1
                 number = self.round_counter
+                private_events = []
+                for item, participant in participants.items():
+                    if participant.name in secrets:
+                        journal = self.private_journals.setdefault(
+                            item, PrivateJournal(self.session_id)
+                        )
+                        private_events.append(
+                            (
+                                item,
+                                journal.append(
+                                    {
+                                        "round_number": number,
+                                        "action": llm_actions.secret_actions[participant.name],
+                                        "resolution": secrets[participant.name],
+                                        "dice_result": pending.secret_dice.get(participant.name),
+                                    }
+                                ),
+                            )
+                        )
                 self.accepted_actions = {
                     key: value
                     for key, value in self.accepted_actions.items()
@@ -628,8 +750,11 @@ class GameEngine(LobbyMixin):
                             player.departure_pending = False
                         if participant.returned:
                             player.return_pending = False
-                self.current_scenario_state = resolution.global_narrative
+                self.current_scenario_state = (
+                    resolution.global_narrative or self.current_scenario_state or ""
+                )
                 self.round_buffer.clear()
+                self.secret_buffer.clear()
                 self.turn_queue = deque(self.join_order)
                 self.pending_resolution = None
                 self.state = GameState.ACTIVE_TURN
@@ -648,6 +773,7 @@ class GameEngine(LobbyMixin):
                 self.pending_delivery.append(
                     ServerEvent(type="state_update", payload=dict(self.latest_round))
                 )
+                self.pending_delivery.extend(private_events)
                 if directive is not None:
                     self.pending_delivery.extend(
                         [
@@ -671,6 +797,10 @@ class GameEngine(LobbyMixin):
                         if name in pending.hidden
                     },
                     chance_events=pending.chance_events,
+                    secret_actions=llm_actions.secret_actions,
+                    secret_resolutions=secrets,
+                    secret_dice_results=pending.secret_dice,
+                    secret_check_outcomes=secret_check_outcomes,
                 )
             except (OSError, RuntimeError):
                 LOGGER.warning("Could not append round %s to transcript", number)

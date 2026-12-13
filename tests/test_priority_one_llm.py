@@ -292,7 +292,7 @@ def test_large_next_action_triggers_summary_and_repeated_memory_survives(caplog)
         manager.set_genesis("A gate. PRIVATE_TRIGGER is an invisible alarm.")
         for _ in range(3):
             manager.history = [
-                {"role": "user", "content": "Alice examines the gate. " * 100},
+                {"role": "user", "content": "Alice examines the gate. " * 85},
                 {"role": "assistant", "content": memory().model_dump_json() + " detail" * 140},
             ]
             await manager._request(
@@ -336,7 +336,7 @@ def test_failed_empty_or_expanding_summary_preserves_original(result, caplog):
         manager = LLMContextManager(client)
         manager.memory = {"role": "user", "content": memory().model_dump_json()}
         manager.history = [
-            {"role": "user", "content": "earlier action " * 160},
+            {"role": "user", "content": "earlier action " * 140},
             {"role": "assistant", "content": "earlier state " * 100},
         ]
         previous_memory, previous_history = manager.memory, manager.history
@@ -519,7 +519,7 @@ def test_cancelling_compaction_keeps_original_memory_and_history():
         manager = LLMContextManager(client)
         manager.memory = {"role": "user", "content": memory().model_dump_json()}
         manager.history = [
-            {"role": "user", "content": "earlier action " * 160},
+            {"role": "user", "content": "earlier action " * 140},
             {"role": "assistant", "content": "earlier state " * 100},
         ]
         previous_memory, previous_history = manager.memory, manager.history

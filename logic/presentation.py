@@ -3,6 +3,16 @@
 import re
 
 
+def strip_empty_discovery_status(result: str) -> str:
+    """Remove a model's empty internal discovery annotation, retaining narrative prose."""
+    return re.sub(
+        r"(?:^|(?<=[.!?]))[ \t]*discover(?:ies|y):[ \t]*none[.!]?[ \t]*(?=$|\r?\n)",
+        "",
+        result,
+        flags=re.IGNORECASE | re.MULTILINE,
+    ).strip()
+
+
 def name_resolution(name: str, result: str) -> str:
     """Normalize exact names without adding labels already supplied by the UI."""
     escaped_name = re.escape(name)

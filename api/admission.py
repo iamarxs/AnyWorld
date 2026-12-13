@@ -2,6 +2,7 @@
 
 import json
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from ipaddress import ip_address, ip_network
 from time import monotonic
 from urllib.parse import urlsplit
@@ -91,10 +92,15 @@ def origin_allowed(socket: WebSocket) -> bool:
     return origin.rstrip("/") in {expected, *settings.server.allowed_origins}
 
 
-async def receive_payload(socket: WebSocket):
+async def receive_payload(socket: WebSocket, *, before_parse: Callable[[], bool] | None = None):
     event = await socket.receive()
     if event["type"] == "websocket.disconnect":
         raise WebSocketDisconnect(event.get("code", 1000))
+    if before_parse is not None and not before_parse():
+        # No parsing is permitted after exhausting the raw ingress allowance.
+        # A transient close lets the browser reconnect with its retained drafts.
+        await socket.close(code=1013)
+        raise WebSocketDisconnect(1013)
     text = event.get("text")
     if text is None:
         await socket.close(code=1003)

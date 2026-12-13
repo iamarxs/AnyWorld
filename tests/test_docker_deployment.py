@@ -127,7 +127,7 @@ def test_compose_variants_preserve_deployment_boundaries(tmp_path, debug, tunnel
     assert Path(template["source"]).is_file()
     flags = dict(zip(llama["command"][::2], llama["command"][1::2]))
     # Flags after --context-shift are unpaired, so inspect those independently.
-    assert flags["--fit-ctx"] == "131072" and flags["--reasoning-budget"] == "-1"
+    assert flags["--fit-ctx"] == "65536" and flags["--reasoning-budget"] == "-1"
     assert flags["--load-mode"] == "mlock" and flags["--temp"] == "1.0"
     assert "--chat-template-file" in llama["command"]
     if tunnel:

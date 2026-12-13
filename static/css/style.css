@@ -8,6 +8,7 @@
     --accent: #7bc9ab;
     --accent-bright: #a3e6c9;
     --action-accent: #ddb780;
+    --secret-accent: #bfa2ee;
     --error: #e47d7d;
     /* Bright colors are used by the active round; past rounds are dimmed below. */
     --player-0: #79c0ff;
@@ -117,8 +118,26 @@ body {
 }
 #chat-form,
 #input-pane {
+    position: relative;
     display: flex;
     border-top: 1px solid var(--border);
+}
+.typing-indicator {
+    position: absolute;
+    left: 0.25rem;
+    bottom: 100%;
+    z-index: 2;
+    max-width: calc(100% - 0.5rem);
+    padding: 0.15rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 0.45rem 0.45rem 0 0;
+    background: var(--panel-raised);
+    color: var(--accent-bright);
+    font-size: 0.75rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
 }
 #title-pane {
     position: relative;
@@ -185,6 +204,72 @@ body {
 }
 #input-pane {
     grid-area: input;
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+}
+#regular-action-controls { min-width: 0; flex: 1; }
+#regular-action-controls label { display: none; }
+#secret-action-controls { flex: 1; min-width: 0; }
+#secret-action-controls label {
+    color: var(--secret-accent);
+    font-weight: 600;
+}
+#secret-action-controls input {
+    width: 100%;
+    border: 1px solid #8d75b5;
+    background: #1e192b;
+}
+#secret-action-controls input::placeholder {
+    color: #b4a6ca;
+    opacity: 1;
+}
+#secret-action-controls input:focus-visible {
+    border-color: var(--secret-accent);
+    box-shadow: 0 0 0 3px rgb(191 162 238 / 18%);
+}
+#secret-action-controls input:disabled {
+    border-color: #514461;
+    cursor: not-allowed;
+}
+.secret-entry {
+    margin: 0.75rem 0;
+    padding: 1rem 1.15rem;
+    border: 1px solid #514461;
+    border-left: 4px solid var(--secret-accent);
+    border-radius: 0.65rem;
+    background: #1e192b;
+    white-space: pre-wrap;
+}
+.secret-entry::first-line {
+    color: var(--secret-accent);
+    font-weight: 600;
+}
+.beta-warning { color: #ffa657; }
+#grid-container:has(#secret-action-controls:not([hidden])) {
+    grid-template-rows: 3% minmax(0, 1fr) auto;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    padding: 0.5rem;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) > div {
+    flex: none;
+    width: 100%;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) label {
+    display: block;
+}
+#input-pane:has(#secret-action-controls:not([hidden])) > button {
+    align-self: flex-end;
+}
+#grid-container:has(#secret-action-controls:not([hidden])) #action-input {
+    min-height: 0;
+    height: auto;
+    border: 1px solid var(--border);
+    border-radius: 0.65rem;
 }
 input,
 textarea,
@@ -446,7 +531,7 @@ button:disabled {
     right: 0.6rem;
     top: 5.5rem;
 }
-#log-pane > :not(.current-round):not(.latest-complete-round):not(.opening-entry):not(#game-banner) {
+#log-pane > :not(.current-round):not(.latest-complete-round):not(.opening-entry):not(.secret-entry):not(#game-banner) {
     opacity: 0.48;
 }
 #log-pane > .current-round,
@@ -463,10 +548,29 @@ button:disabled {
     pointer-events: none;
 }
 @media (max-width: 700px) {
+    html,
+    body {
+        overscroll-behavior: none;
+    }
+    #action-typing {
+        position: static;
+        display: block;
+        max-width: 100%;
+        border-radius: 0.45rem;
+    }
     #grid-container {
+        /* Keep the composer inside the viewport even when browser bars reappear. */
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        height: 100svh;
         grid-template-columns: 100%;
-        grid-template-rows: 7% 46% 40% 7%;
+        grid-template-rows: minmax(2rem, 7%) minmax(0, 46fr) minmax(0, 40fr) auto;
         grid-template-areas: "title" "log" "chat" "input";
+    }
+    #grid-container:has(#secret-action-controls:not([hidden])) {
+        grid-template-rows: minmax(2rem, 7%) minmax(0, 7fr) minmax(0, 3fr) auto;
     }
     #title-pane {
         justify-content: flex-start;
@@ -475,6 +579,7 @@ button:disabled {
     #chat-pane {
         border-top: 1px solid var(--border);
         border-right: 0;
+        overflow: hidden;
     }
     #player-roster {
         padding: 0.4rem 0.65rem;
@@ -493,9 +598,9 @@ button:disabled {
     #chat-messages,
     #log-pane {
         padding: 0.55rem 0.65rem;
+        overscroll-behavior-y: contain;
     }
     #action-input {
-        min-height: 100%;
         opacity: 1;
     }
     #action-input:disabled {
@@ -528,15 +633,42 @@ button:disabled {
     top: 100%;
     left: 0;
     z-index: 20;
-    width: 24rem;
+    width: 29rem;
     max-width: calc(100vw - 3rem);
+    max-height: 80vh;
+    max-height: min(80vh, calc(100svh - 4rem));
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 0.75rem;
     border: 1px solid var(--border);
     border-radius: 0.65rem;
     background: var(--background);
-    white-space: pre-line;
     line-height: 1.5;
+    font-weight: normal;
+    overflow-wrap: anywhere;
 }
+.usage-heading {
+    display: block;
+    color: var(--accent-bright);
+    font-size: 0.85rem;
+}
+.usage-summary { margin: 0.45rem 0; white-space: pre-line; }
+.usage-note { margin: 0.6rem 0 0; color: var(--muted); }
+.usage-breakdown {
+    width: 100%;
+    margin: 0.65rem 0;
+    border-collapse: collapse;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+}
+.usage-breakdown th,
+.usage-breakdown td {
+    padding: 0.3rem 0.35rem;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+}
+.usage-breakdown th:first-child { text-align: left; }
+.usage-breakdown tbody th { font-weight: normal; }
 
 .modal-card h1 {
     font-size: 2rem;

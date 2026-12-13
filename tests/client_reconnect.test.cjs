@@ -1,11 +1,11 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { readFileSync } = require("node:fs");
-const { randomUUID, createHash, webcrypto } = require("node:crypto");
+const { randomUUID, pbkdf2Sync, webcrypto } = require("node:crypto");
 const vm = require("node:vm");
 const path = require("node:path");
 
-const source = ["state", "identity", "rendering", "transport", "accessibility", "journal", "scenarios", "app"]
+const source = ["state", "identity", "typing", "rendering", "transport", "accessibility", "journal", "scenarios", "app"]
     .map((name) => readFileSync(path.join(__dirname, `../static/js/${name}.js`), "utf8"))
     .join("\n");
 
@@ -118,6 +118,241 @@ async function joined(local, session) {
     return tab;
 }
 
+test("typing events are throttled and send no draft or secret text", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    socket.receive("turn_directive", { round_number: 1,
+        active_player_id: socket.url.split("/").at(-1), active_player_name: "Arxs" });
+    const chat = tab.node("chat-input");
+    chat.value = "Private draft";
+    chat.listeners.input();
+    chat.listeners.input();
+    const action = tab.node("action-input");
+    action.value = "Waiting at gate";
+    action.listeners.input();
+    const secret = tab.node("secret-action-input");
+    secret.value = "Hidden plan";
+    secret.listeners.input();
+    assert.deepEqual(socket.sent.filter(event => event.event_type === "typing"), [
+        { event_type: "typing", data: { channel: "chat" } },
+        { event_type: "typing", data: { channel: "action", round_number: 1 } },
+    ]);
+    socket.receive("turn_directive", { round_number: 1,
+        active_player_id: "other", active_player_name: "Eska" });
+    action.listeners.input();
+    assert.equal(socket.sent.filter(event => event.event_type === "typing").length, 2);
+});
+
+test("typing indicators expire, clear on submissions and ignore stale action turns", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    const chat = tab.node("chat-typing");
+    const action = tab.node("action-typing");
+    socket.receive("typing", { name: "Eska", channel: "chat" });
+    assert.match(chat.textContent, /Eska is typing/);
+    socket.receive("typing", { name: "Mira", channel: "chat" });
+    assert.match(chat.textContent, /Eska and Mira are typing/);
+    socket.receive("chat_echo", { name: "Eska", chat: "Hello" });
+    assert.match(chat.textContent, /Mira is typing/);
+    tab.runTimer(4000);
+    assert.equal(chat.hidden, true);
+    socket.receive("turn_directive", { round_number: 2, active_player_id: "other", active_player_name: "Eska" });
+    socket.receive("typing", { name: "Eska", channel: "action", round_number: 1 });
+    assert.equal(action.hidden, true);
+    socket.receive("typing", { name: "Eska", channel: "action", round_number: 2 });
+    assert.match(action.textContent, /Eska is typing/);
+    socket.receive("action_echo", { round_number: 2, player_name: "Eska", action: "Wait" });
+    assert.equal(action.hidden, true);
+    socket.receive("typing", { name: "Eska", channel: "action", round_number: 2 });
+    assert.equal(action.hidden, true);
+    socket.receive("typing", { name: "Eska", channel: "chat" });
+    socket.close();
+    assert.equal(chat.hidden, true);
+    assert.equal(action.hidden, true);
+});
+
+function usageText(tab) {
+    function collect(entry) {
+        return [entry.textContent, ...entry.children.map(collect)].filter(Boolean).join("\n");
+    }
+    return collect(tab.node("token-details"));
+}
+
+test("host statistics identify the measured round and separate inference from other work", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    tab.accept(socket, "Arxs", "private-token", true);
+    tab.session.roundNumber = 13;
+    socket.receive("token_usage", {
+        round_number: 12, round_work_seconds: 88, round_failures: 0,
+        retained_context_tokens: 5000, context_window_size: 32000,
+        round: { attempts: 5, errors: 1, retries: 1, latency_seconds: 70, total_tokens: null },
+        game: { total_tokens: 12345 },
+        round_by_kind: {
+            dice: { attempts: 1, latency_seconds: 8, total_tokens: 100 },
+            dice_audit: { attempts: 1, latency_seconds: 12, total_tokens: 200 },
+            round: { attempts: 2, latency_seconds: 35, total_tokens: null },
+            event_audit: { attempts: 1, latency_seconds: 15, total_tokens: 300 },
+        },
+    });
+    const details = usageText(tab);
+    assert.match(details, /Latest reported round: 12/);
+    assert.match(details, /Inference attempts: 5 \| Errors: 1 \| Retries: 1/);
+    assert.match(details, /Dice planning\n1\n8\.00 s\n100/);
+    assert.match(details, /Dice audit\n1\n12\.00 s\n200/);
+    assert.match(details, /Narrative generation\n2\n35\.00 s\nunknown/);
+    assert.match(details, /Event audit\n1\n15\.00 s\n300/);
+    assert.match(details, /Inference request time: 70\.00 s/);
+    assert.match(details, /Other round processing: 18\.00 s/);
+    assert.match(details, /Total round work: 88\.00 s/);
+    assert.match(details, /Round tokens: unknown/);
+    assert.doesNotMatch(details, /Latest reported round: 13/);
+});
+
+test("usage panel does not display private phases to players or invent missing timings", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    const usage = {
+        round_number: 12, round: { attempts: 1 }, game: {},
+        round_by_kind: { summary_audit: { attempts: 1 } },
+    };
+    socket.receive("token_usage", usage);
+    assert.match(usageText(tab), /Latest reported round: 12/);
+    assert.doesNotMatch(usageText(tab), /Summary audit|Other round processing/);
+    tab.accept(socket, "Arxs", "private-token", true);
+    socket.receive("token_usage", usage);
+    assert.match(usageText(tab), /Summary audit\n1\nunknown\nunknown/);
+    assert.match(usageText(tab), /Other round processing: unknown/);
+    assert.match(usageText(tab), /Total round work: unknown/);
+    socket.receive("token_usage", { round_number: null, game: { total_tokens: 100 } });
+    assert.match(usageText(tab), /No action round reported/);
+    assert.match(usageText(tab), /Game tokens: 100/);
+    assert.doesNotMatch(usageText(tab), /Round tokens:|Summary audit|Total round work/);
+});
+
+test("secret drafts submit together and private replay has its own deduplication", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    socket.receive("auth_ok", { name: "Arxs", reconnect_token: "private-token", state: "ACTIVE_TURN",
+        session_id: "secret-game", secret_actions_enabled: true, round_number: 1,
+        active_player_id: socket.url.split("/").at(-1), players: [], player_order: [] });
+    assert.equal(tab.node("secret-action-controls").hidden, false);
+    tab.node("secret-action-input").value = "Pocket the key";
+    const before = socket.sent.length;
+    tab.node("input-pane").listeners.submit({ preventDefault() {} });
+    assert.equal(socket.sent.length, before, "A regular action is mandatory");
+    tab.node("action-input").value = "Wait";
+    tab.node("input-pane").listeners.submit({ preventDefault() {} });
+    const pair = socket.sent.at(-1).data;
+    assert.equal(pair.secret_action, "Pocket the key");
+    assert.equal(tab.node("secret-action-input").value, pair.secret_action);
+    socket.receive("action_accepted", pair);
+    assert.equal(tab.node("secret-action-input").value, "");
+    const shown = [];
+    tab.runtime.appendText = (container, text) => shown.push(text);
+    const event = { type: "secret_result", payload: { session_id: "secret-game", event_id: 1,
+        round_number: 1, action: "Pocket the key", resolution: "You have the key", dice_result: 73 } };
+    socket.receive(event.type, event.payload);
+    socket.receive("private_journal_page", { session_id: "secret-game", events: [event], cursor: 1 });
+    assert.equal(shown.length, 1);
+    assert.match(shown[0], /73\/100/);
+    assert.equal(vm.runInContext("clientSession.cursor", tab.runtime), 0);
+});
+
+test("action controls stay disabled when another player owns the turn", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    socket.receive("auth_ok", { name: "Arxs", reconnect_token: "private-token", state: "ACTIVE_TURN",
+        session_id: "secret-game", secret_actions_enabled: true, round_number: 1,
+        active_player_id: "another-player", players: [], player_order: [] });
+    assert.equal(tab.node("action-input").disabled, true);
+    assert.equal(tab.node("secret-action-input").disabled, true);
+    assert.equal(tab.node("button").disabled, true);
+});
+
+test("private History uses owner paging while export remains public", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    tab.node("private-history").checked = true;
+    tab.node("private-history").listeners.change();
+    assert.equal(socket.sent.at(-1).event_type, "private_journal_request");
+    assert.equal(socket.sent.at(-1).data.mode, "history");
+    socket.receive("private_journal_page", { events: [{ type: "secret_result",
+        payload: { action: "Take key", resolution: "Key hidden" } }], mode: "history",
+        cursor: 100, has_more: true });
+    assert.equal(tab.node("history-next").disabled, false);
+    tab.node("history-next").listeners.click();
+    assert.equal(socket.sent.at(-1).event_type, "private_journal_request");
+    assert.equal(socket.sent.at(-1).data.after, 100);
+    tab.node("history-export").listeners.click();
+    assert.equal(socket.sent.at(-1).event_type, "journal_request");
+    assert.equal(socket.sent.at(-1).data.mode, "export");
+});
+
+test("identity changes clear private drafts and private rendering within the same game", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    const auth = { name: "Arxs", reconnect_token: "token", state: "ACTIVE_TURN",
+        session_id: "same-game", secret_actions_enabled: true, round_number: 1,
+        players: [], player_order: [] };
+    socket.receive("auth_ok", { ...auth, client_id: "owner-one" });
+    tab.node("action-input").value = "Wait";
+    tab.node("secret-action-input").value = "Private draft";
+    socket.receive("secret_result", { session_id: "same-game", event_id: 1,
+        round_number: 1, action: "A private attempt", resolution: "A private result" });
+    socket.receive("auth_ok", { ...auth, client_id: "owner-two" });
+    assert.equal(tab.node("action-input").value, "");
+    assert.equal(tab.node("secret-action-input").value, "");
+    assert.equal(vm.runInContext("clientSession.privateCursor", tab.runtime), 0);
+    assert.equal(vm.runInContext("clientSession.renderedSecrets.size", tab.runtime), 0);
+});
+
+test("reconnect clears an unaccepted pair from an earlier round", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    const auth = { name: "Arxs", reconnect_token: "token", state: "ACTIVE_TURN",
+        session_id: "same-game", secret_actions_enabled: true, round_number: 1,
+        active_player_id: socket.url.split("/").at(-1), players: [], player_order: [] };
+    socket.receive("auth_ok", auth);
+    tab.node("action-input").value = "Wait";
+    tab.node("secret-action-input").value = "Take key";
+    tab.node("input-pane").listeners.submit({ preventDefault() {} });
+    socket.receive("auth_ok", { ...auth, round_number: 2 });
+    assert.equal(tab.node("action-input").value, "");
+    assert.equal(tab.node("secret-action-input").value, "");
+    assert.equal(vm.runInContext("clientSession.pendingAction", tab.runtime), null);
+});
+
+test("private replay resumes a rate-limited page independently of public replay", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    let rendered = 0;
+    tab.runtime.appendText = () => { rendered++; };
+    socket.receive("auth_ok", { name: "Arxs", reconnect_token: "token", state: "ACTIVE_TURN",
+        session_id: "private-pages", latest_private_event_id: 3205, latest_event_id: 0,
+        players: [], player_order: [] });
+    for (let after = 0; after < 3205; after += 100) {
+        const request = socket.sent.at(-1);
+        assert.equal(request.event_type, "private_journal_request");
+        assert.equal(request.data.after, after);
+        if (after === 3100) {
+            socket.receive("error", { code: "journal_rate_limited", request: request.data,
+                request_event_type: "private_journal_request", retry_after_seconds: 1 });
+            tab.runTimer(1050);
+            assert.deepEqual(socket.sent.at(-1), request);
+        }
+        const cursor = Math.min(after + 100, 3205);
+        socket.receive("private_journal_page", { session_id: "private-pages", mode: "replay",
+            cursor, has_more: cursor < 3205, events: Array.from({length: cursor - after}, (_, n) => ({
+                type: "secret_result", payload: { event_id: after + n + 1, round_number: after + n + 1,
+                    action: "A private action", resolution: "A private result" },
+            })) });
+    }
+    assert.equal(rendered, 3205);
+    assert.equal(tab.session.privateCursor, 3205);
+    assert.equal(tab.session.cursor, 0);
+});
+
 test("same-tab disconnect automatically reuses authenticated credentials", async () => {
     const tab = await joined();
     const first = tab.sockets[0];
@@ -172,6 +407,40 @@ test("draft survives a lost acknowledgment and only its scoped ID clears it", as
     assert.equal(tab.node("action-input").value, "");
 });
 
+test("scoped action rejection reenables the paired drafts without losing their submission ID", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    socket.receive("auth_ok", { name: "Arxs", reconnect_token: "private-token", state: "ACTIVE_TURN",
+        session_id: "session-a", round_number: 1, active_player_id: socket.url.split("/").at(-1),
+        secret_actions_enabled: true, player_order: [], players: [] });
+    const action = tab.node("action-input");
+    const secret = tab.node("secret-action-input");
+    action.value = "Wait at the gate";
+    secret.value = "Pocket the key";
+    tab.node("input-pane").listeners.submit({ preventDefault() {} });
+    const sent = socket.sent.at(-1).data;
+    const rejection = { code: "action_rejected", msg: "Message rate exceeded; please wait.",
+        action_id: sent.action_id, session_id: sent.session_id, round_number: sent.round_number,
+        can_resubmit: true };
+    assert.equal(action.disabled, true);
+    socket.receive("error", { ...rejection, action_id: "other" });
+    socket.receive("error", { ...rejection, round_number: 2 });
+    socket.receive("error", { ...rejection, can_resubmit: false });
+    assert.equal(action.disabled, true);
+    socket.receive("error", rejection);
+    assert.equal(action.disabled, false);
+    assert.equal(secret.disabled, false);
+    assert.equal(action.value, sent.action);
+    assert.equal(secret.value, sent.secret_action);
+    tab.node("input-pane").listeners.submit({ preventDefault() {} });
+    assert.equal(socket.sent.at(-1).data.action_id, sent.action_id);
+    socket.receive("action_accepted", sent);
+    socket.receive("error", rejection);
+    assert.equal(action.disabled, true);
+    assert.equal(action.value, "");
+    assert.equal(secret.value, "");
+});
+
 test("ordered replay renders missed outcomes and public dice once despite live duplicates", async () => {
     const tab = await joined();
     const shown = [];
@@ -196,7 +465,10 @@ test("ordered replay renders missed outcomes and public dice once despite live d
 test("incoming chat preserves action focus and does not pull a reader to the bottom", async () => {
     const tab = await joined();
     let focused = 0;
-    tab.node("action-input").focus = () => { focused += 1; };
+    tab.node("action-input").focus = (options) => {
+        assert.equal(options.preventScroll, true);
+        focused += 1;
+    };
     tab.runtime.applyTurn(tab.sockets[0].url.split("/").at(-1), "Arxs");
     const chat = tab.node("chat-messages");
     chat.scrollHeight = 1000;
@@ -285,7 +557,7 @@ test("recovery binds a newly entered password to the original client ID", async 
     socket.open();
     const id = socket.url.split("/").at(-1);
     assert.equal(socket.sent[0].data.password_digest,
-        createHash("sha256").update("wrong-password" + id).digest("hex"));
+        pbkdf2Sync("wrong-password", id, 600000, 32, "sha256").toString("hex"));
     socket.receive("error", { msg: "Invalid password for this session." });
     assert.equal(next.node("login-modal").hidden, false);
     assert.equal(next.node("chat-input").disabled, true);
@@ -551,6 +823,9 @@ test("named scenarios round-trip every field across tabs without sending private
         "chance-effect": "The ceiling falls", "chance-scope": "per_player",
     };
     for (const [id, value] of Object.entries(fields)) tab.node(id).value = value;
+    tab.node("secret-actions-enabled").checked = true;
+    tab.node("password-input").value = "not-a-scenario-password";
+    tab.node("secret-action-input").value = "not-a-scenario-action";
     const name = "<img src=x onerror=alert(1)>";
     tab.node("scenario-save-name").value = name;
     tab.node("save-scenario").listeners.click();
@@ -562,6 +837,12 @@ test("named scenarios round-trip every field across tabs without sending private
     assert.equal(reopened.node("load-scenario").disabled, false);
     reopened.node("load-scenario").listeners.click();
     for (const [id, value] of Object.entries(fields)) assert.equal(reopened.node(id).value, value);
+    const saved = JSON.parse(local.getItem("artificialDungeonScenarios"))[0];
+    assert.equal(saved.secretActionsEnabled, true);
+    assert.equal(reopened.node("secret-actions-enabled").checked, true);
+    assert.deepEqual(Object.keys(saved).sort(), ["fields", "name", "secretActionsEnabled"]);
+    assert.ok(!JSON.stringify(saved).includes("not-a-scenario-password"));
+    assert.ok(!JSON.stringify(saved).includes("not-a-scenario-action"));
     // Saving a draft does not require a valid chance rule. Loading replaces empty fields too.
     for (const percentage of ["", "100"]) {
         reopened.node("chance-percent").value = percentage;
@@ -617,6 +898,7 @@ test("scenario files round-trip private fields and drafts independently of brows
         "chance-effect": "The ceiling falls", "chance-scope": "per_player",
     };
     for (const percentage of ["0", "100", ""]) {
+        tab.node("secret-actions-enabled").checked = percentage !== "";
         fields["chance-percent"] = percentage;
         for (const [id, value] of Object.entries(fields)) tab.node(id).value = value;
         tab.node("scenario-save-name").value = "Forest / adventure";
@@ -629,6 +911,7 @@ test("scenario files round-trip private fields and drafts independently of brows
         loaded.node("scenario-file").value = "chosen.json";
         await loaded.node("scenario-file").listeners.change();
         for (const [id, value] of Object.entries(fields)) assert.equal(loaded.node(id).value, value);
+        assert.equal(loaded.node("secret-actions-enabled").checked, percentage !== "");
         assert.equal(loaded.node("scenario-save-name").value, "Forest / adventure");
         assert.equal(loaded.node("scenario-file").value, "");
         assert.match(loaded.node("scenario-storage-status").textContent, /file loaded/);

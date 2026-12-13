@@ -11,7 +11,12 @@ from pydantic import BaseModel, ValidationError
 from core.config import settings
 from logic.debug_log import request_type_context
 from logic.usage import UsageTotals, counter
-from .errors import LLMResolutionError, LLMBackendUnavailableError, LLMOutputTruncatedError
+from .errors import (
+    LLMResolutionError,
+    LLMBackendUnavailableError,
+    LLMOutputTruncatedError,
+    LLMRepairError,
+)
 from .request_kind import RequestKind
 
 logger = logging.getLogger("logic.llm_manager")
@@ -145,6 +150,20 @@ async def attempt(
         error = type(exc).__name__
         response = getattr(exc, "completion", response)
         logger.warning("LLM %s failed: %s", kind, error)
+        if isinstance(exc, ValidationError):
+            details = [
+                {"path": list(issue["loc"]), "type": issue["type"], "message": issue["msg"][:300]}
+                for issue in exc.errors(
+                    include_url=False, include_input=False, include_context=False
+                )[:20]
+            ]
+            self._record_diagnostic(
+                "schema_validation", kind, repair_attempt, schema=schema.__name__, fields=details
+            )
+            raise LLMRepairError(
+                "The model response did not match the required schema; no result committed.",
+                "Correct these field validation errors: " + json.dumps(details, ensure_ascii=False),
+            ) from exc
         if error == "LengthFinishReasonError":
             raise LLMOutputTruncatedError(
                 "Model output reached its token limit; no result committed."
@@ -166,7 +185,7 @@ async def attempt(
             "repair_attempt": repair_attempt,
             "attempt": attempt + repair_attempt + 1,
             "estimated_input_tokens": count,
-            "configured_output_tokens": self.budget.output_limit(kind),
+            "configured_output_tokens": self.budget.configured_output_limit(kind),
             "thinking_output_tokens": self.budget.thinking_output_limit(kind),
             "request_output_tokens": self.budget.request_output_limit(kind),
             "counting_method": self.token_count_method,

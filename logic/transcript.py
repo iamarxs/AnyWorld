@@ -21,6 +21,7 @@ class GameTranscript:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.path: Path | None = None
         self._finalized = False
+        self._secret_actions_enabled = False
         self._io_lock = asyncio.Lock()
 
     async def start(
@@ -31,6 +32,8 @@ class GameTranscript:
         private_guidance: str = "",
         *,
         chance_rule: StructuredChanceRule | None = None,
+        secret_actions_enabled: bool = False,
+        private_messages: dict[str, str] | None = None,
     ) -> None:
         """Archive the host scenario and private guidance before the opening state."""
         safe_title = re.sub(r"[^\w\s-]", "", title).strip().replace(" ", "_")[:80]
@@ -79,6 +82,18 @@ class GameTranscript:
                 + "".join(f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in details)
                 + "</dl>\n"
             )
+        private_message_html = ""
+        if secret_actions_enabled and private_messages:
+            items = "".join(
+                f"<dt>{escape(name)}</dt><dd>{escape(message)}</dd>"
+                for name, message in private_messages.items()
+                if message.strip()
+            )
+            if items:
+                private_message_html = (
+                    '<div class="private-events"><h3>Private messages at game start</h3>'
+                    f"<dl>{items}</dl></div>\n"
+                )
         guidance_html = (
             "<h2>Private DM guidance</h2>\n" + guidance_html + chance_html
             if guidance_html or chance_html
@@ -105,19 +120,29 @@ dt{{font-weight:600}}dd{{margin:0 0 .8rem;white-space:pre-wrap}}
 border-radius:.65rem;background:rgb(27 44 40 / 65%);color:var(--text)}}
 .dice-rolls{{padding:.6rem 1rem;background:#1c2b2b;border:1px solid var(--border);
 border-radius:.65rem;margin:.8rem 0}}
+.private-events{{padding:.6rem 1rem;background:#192324;border:1px solid rgb(154 172 168 / 18%);
+border-radius:.65rem;margin:.8rem 0;color:#b5c2be}}
+.private-events dt{{font-weight:600;color:#aebbb7}}
+.private-events dd{{color:#b5c2be}}
 footer{{color:var(--muted);text-align:center;padding:1rem}}
 @media(max-width:700px){{body{{margin:1rem auto;padding:0 .65rem}}}}
 dt.player-color-0{{color:#79c0ff}}dt.player-color-1{{color:#ffa657}}
 dt.player-color-2{{color:#56d364}}dt.player-color-3{{color:#ff7b72}}
 dt.player-color-4{{color:#d2a8ff}}dt.player-color-5{{color:#f2cc60}}
 dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
+.private-events dt.player-color-0{{color:#8ba9bd}}.private-events dt.player-color-1{{color:#b89575}}
+.private-events dt.player-color-2{{color:#779d7b}}.private-events dt.player-color-3{{color:#ba827f}}
+.private-events dt.player-color-4{{color:#a08fb6}}.private-events dt.player-color-5{{color:#b2a36f}}
+.private-events dt.player-color-6{{color:#90aabc}}.private-events dt.player-color-7{{color:#b38fa5}}
 </style></head><body><header><h1>Anyworld - {escape(title)}</h1>
-{scenario_html}{guidance_html}<h2>Opening scenario</h2>
+<p>Secret actions: {'enabled' if secret_actions_enabled else 'disabled'}</p>
+{scenario_html}{guidance_html}{private_message_html}<h2>Opening scenario</h2>
 <p class="state">{escape(initial_state)}</p></header><main>
 """
         async with self._io_lock:
             if self.path is not None or self._finalized:
                 raise RuntimeError("Transcript has already been started or finalized")
+            self._secret_actions_enabled = secret_actions_enabled
             work = asyncio.create_task(asyncio.to_thread(self._create, stem, document))
             try:
                 self.path = await asyncio.shield(work)
@@ -166,6 +191,10 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
         player_colors: dict[str, int] | None = None,
         hidden_dice_results: dict[str, int] | None = None,
         chance_events: list[ChanceEventResult] | None = None,
+        secret_actions: dict[str, str] | None = None,
+        secret_resolutions: dict[str, str] | None = None,
+        secret_dice_results: dict[str, int] | None = None,
+        secret_check_outcomes: dict[str, str] | None = None,
     ) -> None:
         """Append a resolved round's actions, dice and results."""
         if player_colors is None:
@@ -187,24 +216,50 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
             player_colors=player_colors,
         )
         event_section = ""
-        if chance_events:
+        triggered_events = [event for event in chance_events or [] if event.occurred]
+        if triggered_events:
             event_items = "".join(
                 f"<dt>{escape(result.event.source_rule)}</dt>"
                 f"<dd>{escape(result.event.occurrence)}: "
                 f"{result.event.chance_percent}% chance; roll {result.roll}/100; "
                 f"{'triggered' if result.occurred else 'not triggered'}"
                 " (conditional events apply only if the trigger occurs).</dd>"
-                for result in chance_events
+                for result in triggered_events
             )
             event_section = (
                 '<div class="dice-rolls"><h3>Private percentage events</h3>'
                 f"<dl>{event_items}</dl></div>"
             )
+        secret_section = ""
+        if self._secret_actions_enabled:
+            secret_section += self._render_dice_section(
+                secret_dice_results,
+                title="Secret-action checks",
+                player_colors=player_colors,
+                descriptions={
+                    name: outcome.replace("_", " ")
+                    for name, outcome in (secret_check_outcomes or {}).items()
+                },
+            )
+            for title, entries in (
+                ("Secret actions", secret_actions),
+                ("Author-only outcomes", secret_resolutions),
+            ):
+                if entries:
+                    items = "".join(
+                        f"<dt{self._color_attribute(name, player_colors)}>{escape(name)}</dt>"
+                        f"<dd>{escape(text)}</dd>"
+                        for name, text in entries.items()
+                    )
+                    secret_section += (
+                        '<div class="private-events">' f"<h3>{title}</h3><dl>{items}</dl></div>"
+                    )
         section = f"""<article><h2>Round {number}</h2>
 <h3>Player actions</h3><dl>{actions_html}</dl>
 {dice_section}
 {private_section}
 {event_section}
+{secret_section}
 <h3>Results</h3><dl>{results_html}</dl><h3>Resulting state</h3>
 <p class="state">{escape(resolution.global_narrative)}</p></article>
 """
@@ -222,6 +277,7 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
         dice_results: dict[str, int] | None,
         title: str = "Dice rolls",
         player_colors: dict[str, int] | None = None,
+        descriptions: dict[str, str] | None = None,
     ) -> str:
         """Render labeled public or private checks, omitting empty sections."""
         if not dice_results:
@@ -231,8 +287,10 @@ dt.player-color-6{{color:#a5d6ff}}dt.player-color-7{{color:#ff9bce}}
 
         roll_items = []
         for name, value in sorted(dice_results.items()):
-            description = describe_roll(value)
-            label = f"{name}: {value}/100 ({description})"
+            description = describe_roll(value) if descriptions is None else descriptions.get(name)
+            label = f"{name}: {value}/100"
+            if description:
+                label += f" ({description})"
             color = GameTranscript._color_attribute(name, player_colors or {})
             roll_items.append(f"<dt{color}>{escape(label)}</dt><dd></dd>")
         return (

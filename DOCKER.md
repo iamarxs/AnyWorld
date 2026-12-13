@@ -8,6 +8,10 @@ Linux also needs [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/c
 OpenAI requires no local GPU. Verify the engine with `docker info`. On Linux,
 complete [folder permissions setup](#saved-files) before launching either backend.
 
+Secret actions work the same way with Docker as with a regular installation. The host
+can turn them on when creating a scenario; see the [player guide](README.md#secret-actions-optional)
+for how to play, send private messages to the AI, and create hidden goals.
+
 ## Quick Startup
 
 This starts **local llama.cpp on an NVIDIA GPU**, the recommended model for
@@ -111,7 +115,7 @@ MODEL_ALIAS=EZForever/gemma-4-26B-A4B-it-qat-uncensored-heretic-UDmerge-GGUFQ4_K
 
 No model is selected automatically. These weights occupy about 14.3 GB; context,
 KV cache and runtime allocations also need memory. The NVIDIA argument list
-preserves the supplied launch settings, including 131,072-token context fitting;
+preserves the supplied launch settings, including 65,536-token context fitting;
 that context is not guaranteed to fit every 16 GB GPU. The included canonical
 Jinja template permits thinking; the game defaults to `reasoning_effort: none`,
 recommended for gameplay.
@@ -165,12 +169,15 @@ host folders and named volumes. `down --volumes` also deletes named volumes.
 
 Host paths, relative to the project root:
 
-- `data/logged_games/`: HTML transcripts, including hidden guidance and rolls.
+- `data/logged_games/`: HTML transcripts, including hidden guidance, rolls, secret
+  actions and private conversations with the AI.
 - `data/debug/`: raw AI logs, mounted only in debug mode.
 
-Both are excluded from Git and image builds. Sharing transcripts with players after
-a session is encouraged. If you plan to reuse the same hidden instructions, review
-transcripts and debug logs before sharing to preserve the surprises.
+Both are excluded from Git and image builds. Sharing the full transcript after
+a session reveals every player's private actions and messages, not just the
+shared story. Let players know before sharing it. If you plan to reuse the same
+hidden instructions, review the transcript before sharing to preserve the
+surprises. Keep raw debug logs private.
 
 Models and certificates stay in Docker-managed volumes (`anyworld_models` and
 `anyworld_certificates`). Open Docker Desktop's **Volumes** view to inspect them.

@@ -592,9 +592,15 @@ def test_unsupported_hidden_sources_keep_action_roll_public(source):
     assert plan.hidden_rolls == [] and plan.hidden_roll_sources == {}
 
 
-def test_valid_private_source_keeps_its_check_hidden():
+@pytest.mark.parametrize(
+    "guidance",
+    [
+        "The locked gate conceals a private alarm.",
+        'The locked gate opens only with the passphrase "MOON".',
+    ],
+)
+def test_valid_private_source_keeps_its_check_hidden(guidance):
     manager = LLMContextManager(FakeClient())
-    guidance = "The locked gate conceals a private alarm."
     manager.set_genesis("A gate", guidance)
     plan = normalize_hidden_roll_sources(
         DicePlan(
@@ -651,8 +657,8 @@ def test_single_rule_occurrences_survive_retry(tmp_path, monkeypatch, failed_att
         assert [result.roll for result in received[1]] == [1, 100]
         assert [result.occurred for result in received[1]] == [True, False]
         archive = engine.transcript.path.read_text(encoding="utf-8")
-        for roll in (1, 100):
-            assert f"roll {roll}/100" in archive
+        assert "roll 1/100" in archive
+        assert "roll 100/100" not in archive
         assert sender.events_of_type("state_update")[-1].payload["dice_results"] == {}
         await engine.shutdown()
 
@@ -680,9 +686,12 @@ def test_successful_event_omission_is_repaired_or_paused_before_remembering(repa
         def response(kwargs):
             if kwargs["response_format"] is AuditVerdict:
                 audits.append(kwargs)
+                preserved = repair_succeeds and len(audits) == 2
                 return AuditVerdict(
-                    preserved=repair_succeeds and len(audits) == 2,
-                    corrections=["Host's clothes must visibly become a clown costume."],
+                    preserved=preserved,
+                    corrections=(
+                        [] if preserved else ["Host's clothes must visibly become a clown costume."]
+                    ),
                 )
             text = (
                 "Host's clothes become a clown costume."
@@ -846,6 +855,60 @@ def test_round_retries_reuse_events_and_only_private_archives_expose_them(
             assert received[-1][0].event == check and draws == [100, 100]
         else:
             assert received[-1] is None and draws == [100]
+        await engine.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first_draw", [19, 20])
+def test_console_omits_event_text_for_failed_rolls(tmp_path, monkeypatch, caplog, first_draw):
+    caplog.set_level("INFO", logger="logic.engine")
+
+    async def run():
+        engine, sender, resolver = await setup(tmp_path)
+        engine.private_guidance = RULE
+        checks = [event(occurrence="Host enters a tower"), event(occurrence="Player enters a barn")]
+        draws = iter([first_draw, 99])
+        received = []
+
+        async def plan(actions, current_state=""):
+            return DicePlan(
+                rolls={name: False for name in actions}, hidden_rolls=[], chance_events=checks
+            )
+
+        async def resolve(actions, dice_results=None, hidden_rolls=None, chance_events=None):
+            received.extend(chance_events)
+            return RoundResolution(
+                global_narrative="The party looks around.",
+                player_resolutions={name: "Looks around." for name in actions},
+            )
+
+        monkeypatch.setattr(resolver, "plan_dice", plan)
+        monkeypatch.setattr(resolver, "generate_resolution", resolve)
+        monkeypatch.setattr(dice.secrets, "randbelow", lambda upper: next(draws))
+        await submit_round(engine)
+        await engine.wait_for_inference()
+        assert engine.round_counter == 1
+        assert len(received) == 2 and received[1].roll == 100
+        assert not received[1].occurred
+        logs = [
+            record.getMessage()
+            for record in caplog.records
+            if "Private chance events" in record.getMessage()
+        ]
+        assert len(logs) == 1
+        logged_results = json.loads(logs[0].split("results=", 1)[1])
+        assert logged_results == [
+            (
+                received[0].model_dump()
+                if first_draw == 19
+                else {"chance_percent": 20, "roll": 21, "occurred": False}
+            ),
+            {"chance_percent": 20, "roll": 100, "occurred": False},
+        ]
+        archive = engine.transcript.path.read_text(encoding="utf-8")
+        assert "Player enters a barn" not in archive
+        assert ("Host enters a tower" in archive) == (first_draw == 19)
         await engine.shutdown()
 
     asyncio.run(run())

@@ -2,7 +2,7 @@
 
 import pytest
 
-from logic.presentation import name_resolution
+from logic.presentation import name_resolution, strip_empty_discovery_status
 
 
 @pytest.mark.parametrize(
@@ -30,3 +30,19 @@ def test_name_resolution_is_conservative_and_idempotent(name, text, expected):
     result = name_resolution(name, text)
     assert result == expected
     assert name_resolution(name, result) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("The coins remain in his pocket. Discoveries: none.", "The coins remain in his pocket."),
+        ("You wait.\nDiscoveries: none", "You wait."),
+        ("Eska notices your hand.", "Eska notices your hand."),
+        (
+            "You make discoveries: none of them concern the coins.",
+            "You make discoveries: none of them concern the coins.",
+        ),
+    ],
+)
+def test_empty_discovery_status_cleanup(text, expected):
+    assert strip_empty_discovery_status(text) == expected
