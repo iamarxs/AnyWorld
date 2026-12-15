@@ -1,4 +1,44 @@
 "use strict";
+
+let turnAudio;
+let lastSoundRound = null;
+elements.turnSound.checked = readStored("localStorage", "anyworldTurnSound") !== "false";
+elements.turnSound.addEventListener("change", () => {
+    writeStored("localStorage", "anyworldTurnSound", String(elements.turnSound.checked));
+    unlockTurnSound();
+});
+
+// Browsers require a user gesture before audio can play.
+function unlockTurnSound() {
+    if (!elements.turnSound.checked) return;
+    try {
+        turnAudio ??= new AudioContext();
+        if (turnAudio.state === "suspended") turnAudio.resume().catch(() => {});
+    } catch {
+        // Audio is optional; unsupported or blocked playback must not affect turns.
+    }
+}
+document.addEventListener("click", unlockTurnSound);
+document.addEventListener("keyup", unlockTurnSound);
+
+function playTurnSound() {
+    if (!elements.turnSound.checked || turnAudio?.state !== "running") return;
+    try {
+        const now = turnAudio.currentTime;
+        const tone = turnAudio.createOscillator();
+        const volume = turnAudio.createGain();
+        tone.frequency.value = 880;
+        volume.gain.setValueAtTime(0, now);
+        volume.gain.linearRampToValueAtTime(0.15, now + 0.01);
+        volume.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        tone.connect(volume).connect(turnAudio.destination);
+        tone.start(now);
+        tone.stop(now + 0.23);
+    } catch {
+        // Playback failures are non-fatal.
+    }
+}
+
 function handleMessage(message, replayed = false) {
     // Snapshots rebuild the current view after reconnect; live events then update
     // only the affected bounded log, roster, status or input-control state.
@@ -47,6 +87,7 @@ function handleMessage(message, replayed = false) {
         const previousOwner = clientSession.authenticatedOwner || clientSession.draftClientId;
         const identityChanged = previousOwner && previousOwner !== owner;
         if (identityChanged || (payload.session_id && payload.session_id !== clientSession.sessionId)) {
+            lastSoundRound = null;
             clientSession.replaying = false;
             resetJournalRequests();
             clientSession.cursor = 0;
@@ -144,6 +185,11 @@ function handleMessage(message, replayed = false) {
         startRound(payload.round_number);
         syncActions(payload.round_number, payload.submitted_actions);
         applyTurn(payload.active_player_id, payload.active_player_name);
+        if (!replayed && payload.active_player_id === clientSession.clientId &&
+            lastSoundRound !== payload.round_number) {
+            lastSoundRound = payload.round_number;
+            playTurnSound();
+        }
     } else if (type === "round_start") {
         setTypingTurn();
         clientSession.roundNumber = payload.round_number;
@@ -259,6 +305,7 @@ function handleMessage(message, replayed = false) {
 
 elements.loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    unlockTurnSound();
     elements.loginError.textContent = "";
     try {
         const name = elements.name.value.trim();

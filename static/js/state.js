@@ -37,6 +37,7 @@ const elements = {
     identity: document.getElementById("player-identity"),
     log: document.getElementById("log-pane"),
     playerList: document.getElementById("player-list"),
+    turnSound: document.getElementById("turn-sound"),
     lobbyPlayerList: document.getElementById("lobby-player-list"),
     lobbyPlayerCount: document.getElementById("lobby-player-count"),
     chatMessages: document.getElementById("chat-messages"),

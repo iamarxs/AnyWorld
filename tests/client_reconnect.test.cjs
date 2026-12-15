@@ -118,6 +118,48 @@ async function joined(local, session) {
     return tab;
 }
 
+test("turn sound plays once per own live turn and can be muted persistently", async () => {
+    const tab = await joined();
+    const socket = tab.sockets[0];
+    let played = 0;
+    tab.runtime.AudioContext = class {
+        state = "running";
+        currentTime = 0;
+        createOscillator() {
+            return { frequency: {}, connect: target => target, start: () => played++, stop() {} };
+        }
+        createGain() {
+            return { connect() {}, gain: { setValueAtTime() {}, linearRampToValueAtTime() {},
+                exponentialRampToValueAtTime() {} } };
+        }
+    };
+    tab.runtime.document.listeners.click();
+    const checkbox = tab.node("turn-sound");
+    assert.equal(checkbox.checked, true);
+    const ownTurn = round_number => ({ round_number, active_player_id: tab.session.clientId });
+    socket.receive("turn_directive", { round_number: 1, active_player_id: "other" });
+    assert.equal(played, 0);
+    tab.runtime.handleMessage({ type: "turn_directive", payload: ownTurn(1) }, true);
+    assert.equal(played, 0);
+    socket.receive("turn_directive", ownTurn(1));
+    socket.receive("turn_directive", ownTurn(1));
+    assert.equal(played, 1);
+    checkbox.checked = false;
+    checkbox.listeners.change();
+    socket.receive("turn_directive", ownTurn(2));
+    assert.equal(played, 1);
+    assert.equal(browser(tab.localStorage).node("turn-sound").checked, false);
+    checkbox.checked = true;
+    checkbox.listeners.change();
+    socket.receive("turn_directive", ownTurn(3));
+    assert.equal(played, 2);
+    socket.receive("auth_ok", { name: "Arxs", reconnect_token: "private-token",
+        state: "ACTIVE_TURN", session_id: "new-game", players: [], player_order: [], ...ownTurn(1) });
+    assert.equal(played, 2, "Snapshots stay silent");
+    socket.receive("turn_directive", ownTurn(3));
+    assert.equal(played, 3, "A new game resets round deduplication");
+});
+
 test("typing events are throttled and send no draft or secret text", async () => {
     const tab = await joined();
     const socket = tab.sockets[0];

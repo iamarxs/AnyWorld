@@ -85,6 +85,15 @@ body {
     letter-spacing: 0.1em;
     text-transform: uppercase;
 }
+#turn-sound-label {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    margin-top: 0.35rem;
+    color: var(--muted);
+    font-size: 0.75rem;
+    cursor: pointer;
+}
 #player-list,
 #lobby-player-list {
     display: grid;
