@@ -14,6 +14,7 @@ their own words while an AI weaves every choice into a story that keeps unfoldin
   suggest story developments without sending the message to the party.
 - **Secret roles and objectives:** The host can ask the AI to give selected players private
   information when the adventure begins. Players can revisit their own private messages in History.
+- For the trchnically inclined: [PR-5](Pull request #5)
 
 ### Earlier updates (2026-10-07)
 
